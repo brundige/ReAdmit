@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.idea/
+.pytest_cache/
+spark-warehouse/
+metastore_db/
+derby.log
+# keep credentials out of git; copy lakehouse/.env.example to lakehouse/.env
+.env
+.env.prod

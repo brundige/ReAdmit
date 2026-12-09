@@ -76,16 +76,54 @@ The source added a column. See chapter 12 § Schema changes.
 
 ## Postgres source
 
-**`password authentication failed for user "shop"`**
+**`password authentication failed for user "ehr"`**
 The volume was initialised with different credentials. Reset:
 `docker compose rm -sf source-db && docker volume rm lakehouse_source-db-data && docker compose up -d source-db`.
 
 **Schema changes in `01_schema.sql` don't apply**
 Init scripts only run on an empty data volume. Reset as above.
 
+**`generator` fails with `No CMS 'hospitals' file in …/data/landing`**
+The simulator picks its hospitals from the CMS files. Run
+`python -m lakehouse.source.cms` first, from the project root (the landing path is
+relative to where you run it unless `LANDING_DIR` is set).
+
 **`ingest_bronze` always says "no changes" right after generating data**
 That's the 60-second lag (chapter 05). Wait a minute, or set
 `INGEST_LAG_SECONDS=5` while experimenting.
+
+## CMS downloads
+
+**`HTTP Error 403` / `URLError` / timeouts from data.cms.gov**
+A proxy or firewall is blocking Python, or CMS is briefly unavailable (the DAG
+retries 3 times). Workaround: download the CSV in your browser from the dataset page
+and register it: `python -m lakehouse.source.cms --dataset hrrp --file ~/Downloads/<file>.csv`.
+
+**`KeyError: 'modified'` or `no CSV distribution in metastore response`**
+CMS changed its metadata format. Open the metastore URL from chapter 04 in a browser,
+find the new field names, and adjust `fetch_metadata` in `source/cms.py`.
+
+**`[cms] ... already have version` but the file looks wrong or truncated**
+A complete download always has `_metadata.json`. Delete the version folder in
+`data/landing/cms/<dataset>/` and run the downloader again.
+
+**`AnalysisException: ... cannot resolve 'facility_id'` (or another column) in silver**
+CMS renamed a header in a new release. Look at the new header
+(`spark.table("bronze.cms_hospitals").columns`) and add the new name to the matching
+`first_present(...)` call in `cms_cleaning.py`.
+
+**`[CAST_INVALID_INPUT] The value 'N/A' ... cannot be cast`**
+A plain `cast` met a CMS placeholder under Spark 4's ANSI mode. Use the `number(...)`
+helper (`try_cast`) from `cms_cleaning.py` instead.
+
+**Airflow `download_new_versions` fails with `Permission denied: '/opt/airflow/landing/...'`**
+Linux only: set `AIRFLOW_UID=$(id -u)` in `.env` and recreate the container
+(`docker compose up -d airflow`).
+
+**Readmission rates are 0 % everywhere**
+The mart only counts stays whose 30-day window has closed. If you generated fewer
+than ~35 simulated days, nothing is observable yet. Run
+`python -m lakehouse.source.generator --ticks 60`.
 
 ## Airflow
 

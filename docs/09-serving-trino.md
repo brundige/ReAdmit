@@ -85,16 +85,23 @@ $ docker compose exec trino trino --catalog lakehouse
 SHOW SCHEMAS;
 SHOW TABLES FROM gold;
 
-SELECT order_date, sum(revenue) AS revenue
-FROM gold.mart_daily_sales
-GROUP BY 1 ORDER BY 1 DESC;
+-- worst performers: our rate vs CMS, hospitals with enough volume
+SELECT facility_name, state, condition,
+       sum(index_stays)                                              AS stays,
+       round(100.0 * sum(readmissions_30d) / sum(index_stays), 1)    AS our_rate,
+       round(avg(cms_predicted_rate), 1)                             AS cms_predicted
+FROM gold.mart_readmissions
+GROUP BY 1, 2, 3
+HAVING sum(index_stays) >= 30
+ORDER BY our_rate DESC
+LIMIT 10;
 
 -- Iceberg metadata works here too
 SELECT snapshot_id, committed_at, operation
-FROM silver."orders$snapshots" ORDER BY committed_at;
+FROM silver."encounters$snapshots" ORDER BY committed_at;
 
 -- time travel in Trino syntax: paste the oldest snapshot_id from above
-SELECT count(*) FROM silver.orders FOR VERSION AS OF 1234567890123456789;
+SELECT count(*) FROM silver.encounters FOR VERSION AS OF 1234567890123456789;
 quit
 ```
 
@@ -130,13 +137,13 @@ def main() -> None:
     )
     cur = conn.cursor()
     cur.execute("""
-        SELECT count(*)                         AS rows,
-               max(order_date)                  AS latest_day,
-               sum(revenue)                     AS total_revenue
-        FROM mart_daily_sales
+        SELECT count(*)                                                AS rows,
+               max(as_of_date)                                         AS as_of,
+               round(100.0 * sum(readmissions_30d) / sum(index_stays), 2) AS overall_rate
+        FROM mart_readmissions
     """)
-    rows, latest_day, total_revenue = cur.fetchone()
-    print(f"[serving] mart_daily_sales rows={rows} latest_day={latest_day} revenue={total_revenue}")
+    rows, as_of, overall_rate = cur.fetchone()
+    print(f"[serving] mart_readmissions rows={rows} as_of={as_of} overall_rate={overall_rate}%")
     if not rows:
         sys.exit("[serving] mart is empty - dashboards would show nothing")
 
@@ -147,20 +154,23 @@ if __name__ == "__main__":
 
 ```bash
 $ python -m lakehouse.jobs.verify_serving
-[serving] mart_daily_sales rows=37 latest_day=2026-12-09 revenue=48211.53
+[serving] mart_readmissions rows=3412 as_of=2026-12-09 overall_rate=17.84%
 ```
 
 ## Checkpoint
 
-- `SHOW TABLES FROM gold` in Trino lists the five gold tables.
+- `SHOW TABLES FROM gold` in Trino lists the six gold tables.
 - `verify_serving` prints a non-zero row count.
 - Run another manual cycle (generator → bronze → silver → gold), re-run the Trino
   query: Trino sees the new data instantly.
 
-## Exercise
+## Exercises
 
-Run the same revenue-by-category query in Spark and in Trino and time both. Why is
-Trino faster for this, and when would Spark win?
+1. Run the "worst performers" query in Spark and in Trino and time both. Why is Trino
+   faster for this, and when would Spark win?
+2. Write a Trino query that finds hospitals where **our** rate and CMS's **excess
+   readmission ratio** disagree (ours below the national average for the condition,
+   but CMS says ERR > 1). What could explain a disagreement?
 
 ```bash
 $ git add -A && git commit -m "Trino serving"

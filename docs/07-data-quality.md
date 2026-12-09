@@ -6,20 +6,20 @@
 
 ## Concepts
 
-Chapter 06 validated individual **rows** (is this quantity positive?). Data quality
-checks validate **tables** and **assumptions**:
+Chapter 06 validated individual **rows** (is the discharge after the admission?).
+Data-quality checks validate **tables** and **assumptions**:
 
-- Is `order_id` still unique in silver? (If not, the MERGE logic has a bug.)
-- Does every order point to a customer that exists?
-- Is the newest data from today, or did ingestion silently stop?
-- Did a run produce zero rows?
+- Is `encounter_id` still unique in silver? (If not, the MERGE logic has a bug.)
+- Does every encounter point to a hospital that exists in the CMS file?
+- Did CMS send a suspiciously small hospital file (a truncated download)?
+- Are the HRRP rates still percentages, or did CMS switch to fractions?
 
 ### Severity
 
 | Severity | Meaning | Example |
 |---|---|---|
-| `error` | Downstream would be wrong. **Stop the pipeline.** | Duplicate primary keys |
-| `warn` | Worth knowing, not worth stopping for. Record it and continue. | Some orders reference customers we haven't ingested yet |
+| `error` | Downstream would be wrong. **Stop the pipeline.** | Duplicate primary keys; fewer than 1,000 hospitals in the CMS file |
+| `warn` | Worth knowing, not worth stopping for. Record it and continue. | Some encounters reference patients we haven't ingested yet |
 
 Choosing severities is a judgement call you'll revisit. Too many `error`s and the
 pipeline is always red, so people stop looking. Too many `warn`s and nobody notices
@@ -28,12 +28,11 @@ real problems.
 ### Results as data
 
 Every check result is appended to `ops.dq_results`. That turns quality into
-something you can chart: in chapter 11 you'll build a dashboard of failed checks
-over time.
+something you can chart: in chapter 11 you'll build a pipeline-health dashboard.
 
 > Mature tools in this space: **Great Expectations**, **Soda**, **dbt tests**,
-> **Deequ**. Writing a small version yourself first shows you what they do under
-> the hood. The ideas map one-to-one.
+> **Deequ**. Writing a small version yourself first shows you what they do under the
+> hood. The ideas map one-to-one.
 
 ## Steps
 
@@ -169,39 +168,48 @@ from pyspark.sql import SparkSession
 
 from lakehouse.ops import tables
 from lakehouse.quality import checks as c
-from lakehouse.transform.cleaning import VALID_STATUSES
+from lakehouse.transform.cleaning import HRRP_CONDITIONS, VALID_STATUSES
 
 
 def _checks_for(spark: SparkSession, entity: str) -> list[c.Check]:
-    if entity == "customers":
+    if entity == "patients":
         return [
-            c.not_null("customer_id"), c.unique("customer_id"),
-            c.expression("country_is_iso2", "length(country) = 2"),
-            c.expression("mostly_valid_emails", "email_valid", severity="warn"),
+            c.not_null("patient_id"), c.unique("patient_id"),
+            c.accepted_values("sex", ["F", "M", "U"]),
+            c.unique("mrn", severity="warn"),
+            c.expression("mostly_valid_birth_dates", "birth_date_valid", severity="warn"),
         ]
-    if entity == "products":
-        return [
-            c.not_null("product_id"), c.unique("product_id"), c.unique("sku", severity="warn"),
-            c.expression("price_non_negative", "unit_price >= 0"),
-        ]
-    if entity == "orders":
+    if entity == "encounters":
         checks = [
-            c.not_null("order_id"), c.unique("order_id"),
+            c.not_null("encounter_id"), c.unique("encounter_id"),
             c.accepted_values("status", VALID_STATUSES),
+            c.accepted_values("condition", HRRP_CONDITIONS + ["OTHER"]),
+            c.expression("discharge_after_admit", "discharge_ts IS NULL OR discharge_ts >= admit_ts"),
+            c.expression("plausible_length_of_stay",
+                         "discharge_ts IS NULL OR discharge_ts < admit_ts + INTERVAL 365 DAYS",
+                         severity="warn"),
         ]
-        if tables.table_exists(spark, "silver.customers"):
-            checks.append(c.relationship("customer_id", spark.table("silver.customers"), "customer_id"))
+        if tables.table_exists(spark, "silver.patients"):
+            checks.append(c.relationship("patient_id", spark.table("silver.patients"), "patient_id"))
+        if tables.table_exists(spark, "silver.hospitals"):
+            checks.append(c.relationship("facility_id", spark.table("silver.hospitals"), "facility_id"))
         return checks
-    if entity == "order_items":
-        checks = [
-            c.not_null("order_item_id"), c.unique("order_item_id"),
-            c.expression("quantity_positive", "quantity > 0"),
+    if entity == "hospitals":
+        return [
+            c.not_null("facility_id"), c.unique("facility_id"), c.min_rows(1000),
+            c.expression("rating_1_to_5", "overall_rating IS NULL OR overall_rating BETWEEN 1 AND 5"),
+            c.expression("state_is_2_letters", "length(state) = 2"),
         ]
-        if tables.table_exists(spark, "silver.orders"):
-            checks.append(c.relationship("order_id", spark.table("silver.orders"), "order_id"))
-        if tables.table_exists(spark, "silver.products"):
-            checks.append(c.relationship("product_id", spark.table("silver.products"), "product_id"))
-        return checks
+    if entity == "hrrp":
+        return [
+            c.unique("facility_id", "measure_name"),
+            c.accepted_values("condition", HRRP_CONDITIONS),
+            c.expression("rates_are_percentages",
+                         "predicted_rate IS NULL OR predicted_rate BETWEEN 0 AND 100"),
+            c.expression("err_plausible",
+                         "excess_readmission_ratio IS NULL OR excess_readmission_ratio BETWEEN 0.3 AND 3",
+                         severity="warn"),
+        ]
     raise ValueError(f"unknown entity {entity}")
 
 
@@ -210,9 +218,16 @@ def check_silver(spark: SparkSession, entity: str) -> None:
     c.run_checks(spark, table, spark.table(table), _checks_for(spark, entity))
 ```
 
-Notice the `relationship` checks are `warn`, not `error`. An order can legitimately
-arrive before its customer (different tables, ingested in the same run, or a
-quarantined customer). We want to *see* orphans, not block on them.
+Worth noticing:
+
+- **`min_rows(1000)` on hospitals** catches a truncated or wrong file *before* it
+  replaces a good silver table. This is a "volume" check, one of the most useful
+  kinds for file feeds.
+- **`rates_are_percentages`** encodes an assumption about CMS's format. If CMS ever
+  changes it, you find out from a red task, not from a dashboard showing 0.2 % rates.
+- **The `relationship` checks are `warn`.** An encounter can legitimately arrive
+  before its patient row (different tables, same run), or a dirty facility id that
+  couldn't be repaired. We want to *see* orphans, not block on them.
 
 ### 3. Tests for the framework
 
@@ -247,30 +262,42 @@ $ pytest -q
 
 ### 4. Run silver with checks
 
-The quality checks only run when there's new data, so generate some first:
+EHR checks run when there's new data, so generate some first:
 
 ```bash
-$ python -m lakehouse.source.generator --ticks 3
+$ python -m lakehouse.source.generator --ticks 2
 $ sleep 60 && python -m lakehouse.jobs.ingest_bronze && python -m lakehouse.jobs.build_silver
 ```
 
 ```text
-  [dq] PASS silver.orders                not_null(order_id)                       violations=0
-  [dq] PASS silver.orders                unique(order_id)                         violations=0
-  [dq] PASS silver.orders                accepted_values(status)                  violations=0
-  [dq] PASS silver.orders                relationship(customer_id)                violations=0
-  ...
-  [dq] WARN silver.order_items           relationship(order_id)                   violations=7
+  [dq] PASS silver.encounters            not_null(encounter_id)                   violations=0
+  [dq] PASS silver.encounters            unique(encounter_id)                     violations=0
+  [dq] PASS silver.encounters            accepted_values(condition)               violations=0
+  [dq] PASS silver.encounters            discharge_after_admit                    violations=0
+  [dq] WARN silver.encounters            relationship(patient_id)                 violations=3
+  [dq] PASS silver.encounters            relationship(facility_id)                violations=0
 ```
 
-That `WARN` is real: line items whose order was quarantined (no customer) are
-orphans. Exactly the kind of thing you want surfaced.
+`relationship(facility_id)` passing is worth a moment: thanks to the CCN padding
+in chapter 06, every repaired `10001` now matches `010001` in the CMS file. Comment
+out the `normalize_ccn` line, rebuild, and watch it turn into a warning.
 
-### 5. Query the history
+CMS checks run when a new version is published. To run them now, reset the CMS silver
+watermark (chapter 12 explains this in depth):
 
 ```python
 from lakehouse.spark import get_spark
 spark = get_spark("explore")
+spark.sql("DELETE FROM ops.watermarks WHERE pipeline = 'silver' AND entity LIKE 'cms_%'")
+```
+
+```bash
+$ python -m lakehouse.jobs.build_silver
+```
+
+### 5. Query the history
+
+```python
 spark.sql("""
   SELECT table_name, check_name, severity, passed, failed_rows, checked_at
   FROM ops.dq_results
@@ -280,30 +307,31 @@ spark.sql("""
 
 ### 6. See it fail (on purpose)
 
-In `silver_checks.py`, temporarily remove `"cancelled"` from the accepted statuses:
+In `silver_checks.py`, change the hospitals volume check to something impossible:
 
 ```python
-c.accepted_values("status", ["pending", "paid", "shipped", "delivered"]),
+c.min_rows(100000),
 ```
 
-Generate data, ingest, build silver. The job raises
-`DataQualityError: silver.orders: 1 check(s) failed: accepted_values(status)` and
-exits non-zero. In chapter 10 that's what turns an Airflow task red. Revert the
-change and re-run; because the watermark didn't move, the same batch is reprocessed
-and passes.
+Reset the CMS watermark again (step 4) and run `build_silver`. The job raises
+`DataQualityError: silver.hospitals: 1 check(s) failed: min_rows(100000)` and exits
+non-zero. In chapter 10 that turns an Airflow task red. Revert and re-run: the
+watermark didn't move, so the same snapshot is reprocessed and passes.
 
 ## Checkpoint
 
-- `ops.dq_results` has rows for every silver table.
+- `ops.dq_results` has rows for all four silver tables.
 - You've seen a `FAIL` stop the job and a re-run recover.
 
 ## Exercises
 
-1. Add `fresh_within("updated_at", 120)` to orders. When would it warn?
-2. Write a check `no_future_orders`: `order_ts <= current_timestamp()`.
-3. The checks run *after* the MERGE, so bad data is briefly visible in silver before
-   the job fails. Look up the **write-audit-publish** pattern with Iceberg branches
-   (chapter 12 discusses it). How would it fix this?
+1. Add `fresh_within("updated_at", 120)` to encounters. When would it warn?
+2. Write a check `no_future_admissions`: `admit_ts <= current_timestamp()`.
+3. Add a **reconciliation** check on HRRP: for rows where both are present,
+   `cms_readmissions / cms_discharges * 100` should be "close" to `predicted_rate`.
+   How close is close? What does a big gap tell you?
+4. For the CMS tables the checks run *after* the atomic replace, so a bad file is
+   briefly live. Look up **write-audit-publish** with Iceberg branches (chapter 12).
 
 ```bash
 $ git add -A && git commit -m "Data quality"

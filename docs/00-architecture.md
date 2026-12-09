@@ -5,14 +5,27 @@
 
 ## The problem
 
-A business runs on **operational databases** (OLTP): the shop's Postgres stores
-customers, orders and products. These databases are built for many small, fast
-reads and writes ("insert this order"), not for questions like *"revenue by
-category per day for the last year"*. Running those analytical queries on the
-production database slows down the shop, and the data is messy anyway.
+A hospital network runs on **operational systems**: its electronic health record
+(EHR) database stores patients and hospital stays (encounters). These databases are
+built for many small, fast reads and writes ("admit this patient"), not for questions
+like *"30-day readmission rate by hospital and condition, month by month, compared
+with the national benchmark"*. Running those analytical queries on the clinical
+database slows it down, and the data is messy anyway.
 
-So we copy the data, on an interval, into a separate **analytical platform**, clean
-and reshape it there, and point dashboards at the result. That's a data pipeline.
+On top of that, the benchmark lives somewhere else entirely: the Centers for Medicare
+& Medicaid Services (CMS) publishes hospital information and readmission figures as
+public files a few times a year.
+
+So we copy both sources, on an interval, into a separate **analytical platform**,
+clean and combine them there, and point dashboards at the result. That's a data
+pipeline.
+
+### The two sources
+
+| Source | Real? | Shape | How we ingest it |
+|---|---|---|---|
+| **CMS Provider Data**: Hospital General Information + Hospital Readmissions Reduction Program (HRRP) | Real, public | CSV files, full snapshot per release | Check the CMS API daily; download new versions to a landing zone; load into bronze |
+| **EHR**: patients and encounters at 50 real hospitals | Synthetic (no real patients) | Postgres tables, rows updated in place | Incremental JDBC extract every 30 minutes |
 
 ## The lakehouse pattern
 
@@ -42,7 +55,7 @@ We organise tables into three layers (Iceberg *namespaces*):
 
 | Layer | Contents | Rules |
 |---|---|---|
-| **Bronze** | Raw copies of source rows, plus ingestion metadata | Append-only. Never modified. Your safety net: anything downstream can be rebuilt from here. |
+| **Bronze** | Raw copies of source rows and CMS file snapshots, plus ingestion metadata | Append-only. Never modified. Your safety net: anything downstream can be rebuilt from here. |
 | **Silver** | One clean, current row per business entity | Deduplicated, typed, validated, standardised. Bad rows go to `quarantine`. |
 | **Gold** | Business-ready models: star schema + marts | Shaped for questions people ask. What dashboards read. |
 
@@ -53,21 +66,22 @@ Two helper namespaces:
 
 ## How a run works
 
-Every 30 minutes Airflow runs four tasks in order:
+Once a day Airflow checks CMS for a new release (`cms_reference`), and every 30
+minutes it runs the main pipeline:
 
 ```mermaid
 sequenceDiagram
     participant AF as Airflow
-    participant PG as Postgres (source)
+    participant PG as EHR Postgres
     participant BR as Bronze
     participant SV as Silver
     participant GD as Gold
     participant TR as Trino
     AF->>PG: ingest_bronze: rows with updated_at > watermark
     PG-->>BR: append raw rows
-    AF->>SV: build_silver: new bronze rows → dedupe, clean, MERGE
+    AF->>SV: build_silver: new bronze rows → dedupe, clean, MERGE<br/>(+ newest CMS snapshot if any)
     SV-->>SV: data-quality checks
-    AF->>GD: build_gold: dims, incremental fact, mart
+    AF->>GD: build_gold: dims, readmission fact, mart vs CMS
     GD-->>GD: data-quality checks
     AF->>TR: verify_serving: can BI read fresh data?
 ```
@@ -94,7 +108,7 @@ sequenceDiagram
 |---|---|---|
 | `rustfs` | S3-compatible object storage | API `localhost:9000`, console http://localhost:9001 |
 | `iceberg-rest` | Iceberg REST catalog | http://localhost:8181 |
-| `source-db` | Postgres with the shop data | `localhost:5433` |
+| `source-db` | Postgres with the synthetic EHR | `localhost:5433` |
 | `airflow` | Scheduler + UI | http://localhost:8080 |
 | `airflow` (Spark UI) | UI of the Spark job running right now | http://localhost:4040 |
 | `trino` | SQL query engine | http://localhost:8081 |
@@ -107,17 +121,18 @@ lakehouse/
 ├── docker-compose.yml          # every service
 ├── .env                        # local credentials
 ├── requirements.txt
+├── data/landing/               # raw CMS files, exactly as downloaded
 ├── infra/
 │   ├── airflow/                # Airflow image with Java + PySpark
 │   ├── superset/               # Superset image with the Trino driver
 │   ├── trino/catalog/          # Trino → Iceberg connection
-│   └── source-db/              # Postgres schema for the shop
+│   └── source-db/              # Postgres schema for the EHR
 ├── src/lakehouse/
 │   ├── config.py               # settings from env vars
 │   ├── spark.py                # SparkSession factory
 │   ├── ops/                    # table helpers, watermarks
-│   ├── source/generator.py     # fake shop activity
-│   ├── transform/cleaning.py   # silver rules (pure functions)
+│   ├── source/                 # CMS downloader, EHR simulator
+│   ├── transform/              # silver rules (pure functions)
 │   ├── quality/                # data-quality framework + checks
 │   ├── model/star.py           # gold models (pure functions)
 │   └── jobs/                   # runnable entry points
@@ -129,7 +144,7 @@ lakehouse/
 
 You should be able to answer, in a sentence each:
 
-- Why not run dashboards directly on the shop's Postgres?
+- Why not run dashboards directly on the EHR's Postgres?
 - What does Iceberg add on top of Parquet files?
 - Why is bronze append-only?
 

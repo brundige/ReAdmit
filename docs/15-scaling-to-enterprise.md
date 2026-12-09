@@ -63,10 +63,24 @@ Your PySpark models map directly to dbt models.
 provider) records which job read and wrote which table, so you can answer "which
 dashboards break if this source is late?".
 
-**Governance.** Tag PII columns (emails!) in bronze, mask or hash them in silver,
-apply role-based and row-level access in the catalog and Trino, and set retention
-policies (expire snapshots, delete old bronze partitions) to satisfy regulations like
-GDPR's right to erasure.
+**Governance, especially for health data.** With real patients, names, MRNs,
+birth dates and zip codes are **protected health information (PHI)**. In the US,
+HIPAA governs who may see it and how it's secured. In practice:
+
+- **Classify and tag** PHI columns from bronze onwards. Your catalog should know that
+  `bronze.patients.mrn` is PHI.
+- **Minimise:** keep identifiers in bronze and silver only, behind strict access, and
+  give gold and dashboards de-identified data, as `dim_patient` already does (birth
+  year and 3-digit zip only).
+- **Control access:** role-based and row-level policies in the catalog and Trino (a
+  hospital's analysts see only their hospital); every query audited.
+- **Encrypt** storage and connections; sign a Business Associate Agreement (BAA)
+  with any cloud provider that holds PHI.
+- **Retention:** expire snapshots and delete old bronze partitions per policy.
+  Remember that Iceberg time travel keeps "deleted" data until snapshots expire.
+
+Get a privacy or compliance professional involved before real patient data touches
+the platform. These notes are a starting point, not legal advice.
 
 **Cost.** Partitioning and compaction (chapter 12) cut compute; lifecycle rules move
 old bronze data to cheaper storage tiers; autoscaling clusters shut down when idle.

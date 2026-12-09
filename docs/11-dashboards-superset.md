@@ -1,7 +1,8 @@
 # 11 · Dashboards with Superset
 
-> **Goal:** connect Superset to Trino and build a sales dashboard and a data-quality
-> dashboard that refresh themselves as the pipeline runs.
+> **Goal:** connect Superset to Trino and build a readmissions dashboard (our rates
+> vs CMS) and a pipeline-health dashboard that refresh themselves as the pipeline
+> runs.
 
 ## Concepts
 
@@ -13,7 +14,7 @@
 - **Chart → Dashboard:** visualisations, arranged on a page with filters.
 
 Superset only *queries*; it never copies data. When the pipeline updates
-`gold.mart_daily_sales`, the next dashboard refresh shows it.
+`gold.mart_readmissions`, the next dashboard refresh shows it.
 
 ## Steps
 
@@ -95,42 +96,50 @@ trino://superset@trino:8080/lakehouse
 Try **SQL → SQL Lab**: pick the database, schema `gold`, and run
 
 ```sql
-SELECT * FROM mart_daily_sales ORDER BY order_date DESC LIMIT 50
+SELECT * FROM mart_readmissions ORDER BY discharge_month DESC LIMIT 50
 ```
 
 ### 4. Create datasets
 
-**Datasets → + Dataset**: database *Trino*, schema `gold`, table `mart_daily_sales`
+**Datasets → + Dataset**: database *Trino*, schema `gold`, table `mart_readmissions`
 → **Create dataset and create chart**.
 
-Then edit the dataset (**Datasets → ✎ on mart_daily_sales → Metrics**) and add
+Then edit the dataset (**Datasets → ✎ on mart_readmissions → Metrics**) and add
 reusable metrics:
 
 | Metric name | SQL expression |
 |---|---|
-| `total_revenue` | `SUM(revenue)` |
-| `total_orders` | `SUM(orders)` |
-| `aov` | `SUM(revenue) / NULLIF(SUM(orders), 0)` |
+| `index_stays` | `SUM(index_stays)` |
+| `readmissions` | `SUM(readmissions_30d)` |
+| `readmission_rate` | `100.0 * SUM(readmissions_30d) / NULLIF(SUM(index_stays), 0)` |
+| `cms_predicted_rate` | `SUM(cms_predicted_rate * index_stays) / NULLIF(SUM(CASE WHEN cms_predicted_rate IS NOT NULL THEN index_stays END), 0)` |
 
-> Why not `AVG(avg_order_value)`? Averaging pre-computed averages weights every
-> row equally regardless of size: a classic BI mistake. Re-derive ratios from sums.
+> Why not `AVG(observed_rate)`? Averaging pre-computed rates gives a hospital with 3
+> stays the same weight as one with 300: a classic BI mistake. Always re-derive
+> ratios from sums. Likewise the CMS benchmark is weighted by our volume, so it's
+> compared like-for-like with our rate.
 
 Repeat for `ops.dq_results` (schema `ops`).
 
 ### 5. Build charts
 
 Menus move a little between Superset versions, but the flow is: **Charts → + Chart →
-pick dataset → pick type → configure → Save (add to a new dashboard "Shop sales")**.
+pick dataset → pick type → configure → Save (add to a new dashboard "Readmissions")**.
 
 | Chart | Type | Configuration |
 |---|---|---|
-| Revenue (last 7 days) | **Big Number with Trendline** | Metric `total_revenue`, time column `order_date`, time grain *Day* |
-| Revenue by day | **Line Chart** | X-axis `order_date` (grain *Day*), metric `total_revenue`, dimension `category` |
-| Revenue by category | **Bar Chart** | X-axis `category`, metric `total_revenue`, sort descending |
-| Orders by country | **Pie Chart** or **World Map** | Dimension `country`, metric `total_orders` |
-| Average order value | **Big Number** | Metric `aov` |
+| 30-day readmission rate | **Big Number with Trendline** | Metric `readmission_rate`, time column `discharge_month`, grain *Month* |
+| Index stays | **Big Number** | Metric `index_stays` |
+| Rate by month and condition | **Line Chart** | X-axis `discharge_month` (grain *Month*), metric `readmission_rate`, dimension `condition` |
+| Ours vs CMS by condition | **Bar Chart** | X-axis `condition`, metrics `readmission_rate` **and** `cms_predicted_rate` (two bars per condition) |
+| Ours vs CMS per hospital | **Bubble Chart** | Entity `facility_name`, series `condition`, X `cms_predicted_rate`, Y `readmission_rate`, size `index_stays` |
+| Hospital league table | **Table** | Group by `facility_name, state, overall_rating, condition`; metrics `index_stays, readmission_rate, cms_predicted_rate`, plus `MAX(cms_excess_readmission_ratio)` labelled *CMS ERR*; sort by `readmission_rate` desc |
 
-For the **data-quality dashboard** ("Pipeline health"), from `ops.dq_results`:
+The bubble chart is the known-answer test made visual: bubbles should scatter around
+the diagonal (our rate ≈ CMS predicted), with small hospitals (small bubbles) spread
+widest because few stays make rates noisy.
+
+For the **pipeline-health dashboard** ("Pipeline health"), from `ops.dq_results`:
 
 | Chart | Type | Configuration |
 |---|---|---|
@@ -139,29 +148,34 @@ For the **data-quality dashboard** ("Pipeline health"), from `ops.dq_results`:
 
 ### 6. Assemble the dashboard
 
-Open **Dashboards → Shop sales → Edit dashboard**: drag charts into a layout, add a
-**native filter** (Filters panel → + → *Value* filter on `category`, and a *Time range*
-filter on `order_date`), then **Save**.
+Open **Dashboards → Readmissions → Edit dashboard**: drag charts into a layout, add
+**native filters** (Filters panel → + → *Value* filters on `condition`, `state` and
+`facility_name`, and a *Time range* filter on `discharge_month`), then **Save**.
 
 Make it live: **⋯ (dashboard menu) → Set auto-refresh interval → 10 minutes**. With
-the pipeline running every 30 minutes and the simulator every 5, watch the numbers
-change over the next hour.
+the pipeline running every 30 minutes and the simulator every 5, new discharge months
+fill in as simulated time passes.
 
 ## Checkpoint
 
-- The *Shop sales* dashboard shows revenue by day and category, and moves over time.
-- The *Pipeline health* dashboard shows check results, including the orphan warnings
-  from chapter 07.
-- Filtering by category updates every chart.
+- The *Readmissions* dashboard shows rates by month and condition, and ours vs CMS.
+- In the bar chart, HIP_KNEE has the lowest rate on both sides, and the ranking of
+  conditions matches CMS.
+- The *Pipeline health* dashboard shows check results, including the orphan
+  warnings from chapter 07.
+- Filtering by state updates every chart.
 
 ## Exercises
 
-1. Build a chart from the star schema instead of the mart: create a *virtual
-   dataset* in SQL Lab joining `fct_order_items` to `dim_product` and `dim_date`
-   ("Save → Save dataset"), then chart revenue by `day_name`.
+1. Build a chart from the star schema instead of the mart: in SQL Lab, join
+   `fct_encounters` to `dim_hospital` and `dim_condition`, compute the distribution of
+   `days_to_readmission`, "Save → Save dataset", and chart it as a histogram. Do
+   readmissions cluster early in the 30-day window?
 2. Add a **freshness tile**: Big Number of
    `date_diff('minute', max(_silver_loaded_at), current_timestamp)` on
-   `silver.orders`. It's the single most useful number on a pipeline dashboard.
+   `silver.encounters`. It's the single most useful number on a pipeline dashboard.
+3. Add a **"CMS data version"** text tile showing `max(cms_version)` from
+   `silver.hospitals`, so viewers know which CMS release the benchmarks come from.
 
 ```bash
 $ git add -A && git commit -m "Superset dashboards"

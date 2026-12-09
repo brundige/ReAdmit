@@ -1,13 +1,20 @@
 # Build a Spark Lakehouse from Scratch
 
-A hands-on tutorial that takes you from an empty folder to a working data platform:
-data is **ingested on a schedule**, **cleaned**, **transformed**, **modeled** into a
-star schema and **published to a dashboard**. Everything runs on open-source tools
-on your own machine for free.
+A hands-on tutorial that takes you from an empty folder to a working healthcare data
+platform: data is **ingested on a schedule**, **cleaned**, **transformed**,
+**modeled** into a star schema and **published to a dashboard**. Everything runs on
+open-source tools on your own machine for free.
+
+**The use case:** hospital 30-day readmissions. You'll combine **real public data
+from CMS** (Hospital General Information and the Hospital Readmissions Reduction
+Program) with a **synthetic patient-records (EHR) database** that simulates
+admissions, discharges and readmissions at 50 real hospitals. Then you'll compare
+each hospital's readmission rates from your own data with what CMS publishes.
 
 ```mermaid
 flowchart LR
-    A[(Postgres<br/>source DB)] -->|JDBC, every 30 min| B[Bronze<br/>raw]
+    A[(Synthetic EHR<br/>Postgres)] -->|JDBC, every 30 min| B[Bronze<br/>raw]
+    CMS[CMS API<br/>real hospital data] -->|daily check,<br/>new files only| L[Landing zone] --> B
     B -->|dedupe + clean| C[Silver<br/>conformed]
     C -->|star schema| D[Gold<br/>marts]
     D --> E[Trino]
@@ -26,12 +33,13 @@ flowchart LR
 
 | Layer | Tool | You'll learn |
 |---|---|---|
-| Source system | PostgreSQL 17 + a data generator | What OLTP data looks like, why it's messy |
+| Sources | CMS Provider Data API (real) + PostgreSQL 17 EHR simulator (synthetic) | File/API ingestion, database extracts, why source data is messy |
 | Object storage | RustFS (S3-compatible) | Why lakehouses keep data in object storage |
 | Table format | Apache Iceberg 1.12 | ACID tables, `MERGE`, snapshots, time travel |
 | Catalog | Iceberg REST catalog | How different engines find the same tables |
 | Processing | Apache Spark 4.1 (PySpark) | Batch ETL, windows, joins, incremental loads |
 | Data quality | A small framework you write | Checks, severities, quarantine tables |
+| Modeling | Star schema + readmissions mart | Grain, late-arriving facts, the HRRP 30-day rule |
 | Orchestration | Apache Airflow 3 | DAGs, schedules, retries, idempotency |
 | Serving | Trino | Fast SQL for BI tools on the same tables |
 | Dashboards | Apache Superset 6 | Datasets, charts, dashboards, auto-refresh |
@@ -40,7 +48,7 @@ flowchart LR
 
 - **A computer with 16 GB RAM** (8 GB works up to chapter 9, the full stack wants ~10 GB)
 - About **20 GB free disk**
-- Comfort with Python and basic SQL; no Spark, Docker or Airflow experience needed
+- Comfort with Python and basic SQL; no Spark, Docker, Airflow or healthcare experience needed
 - Internet access the first time (Docker images and Spark jars are downloaded once)
 
 Chapter 01 walks through installing Docker, Java, Python and PyCharm.
@@ -67,14 +75,14 @@ much more. Every file is shown in full, with its path in the heading above it.
 | 01 | [Dev environment](01-dev-environment.md) | Docker, Java, Python, PyCharm, project skeleton | 45 min |
 | 02 | [Storage and catalog](02-storage-and-catalog.md) | RustFS + Iceberg REST catalog in Docker | 30 min |
 | 03 | [Spark meets Iceberg](03-spark-and-iceberg.md) | First Iceberg tables, snapshots, time travel | 60 min |
-| 04 | [The source system](04-source-system.md) | A Postgres "shop" that generates messy data | 30 min |
-| 05 | [Bronze: ingestion](05-ingestion-bronze.md) | Incremental, watermark-based ingestion | 60 min |
-| 06 | [Silver: cleaning](06-silver-cleaning.md) | Dedupe, clean, quarantine, MERGE, unit tests | 75 min |
+| 04 | [The sources](04-source-system.md) | Real CMS hospital data + a synthetic patient-records (EHR) database | 45 min |
+| 05 | [Bronze: ingestion](05-ingestion-bronze.md) | Incremental DB extracts + versioned file snapshots | 75 min |
+| 06 | [Silver: cleaning](06-silver-cleaning.md) | Dedupe, clean, type CMS placeholders, quarantine, tests | 90 min |
 | 07 | [Data quality](07-data-quality.md) | A checks framework with severities and history | 45 min |
-| 08 | [Gold: modeling](08-gold-modeling.md) | Star schema, incremental fact, dashboard mart | 75 min |
+| 08 | [Gold: modeling](08-gold-modeling.md) | Star schema, readmission logic, mart vs CMS benchmarks | 90 min |
 | 09 | [Serving with Trino](09-serving-trino.md) | Query the lakehouse with a second engine | 30 min |
 | 10 | [Orchestration with Airflow](10-orchestration-airflow.md) | Run it all on an interval, hands-free | 60 min |
-| 11 | [Dashboards with Superset](11-dashboards-superset.md) | Charts and an auto-refreshing dashboard | 45 min |
+| 11 | [Dashboards with Superset](11-dashboards-superset.md) | Readmissions dashboard: ours vs CMS | 45 min |
 | 12 | [Operations](12-operations.md) | Maintenance, recovery, replay, schema changes | 60 min |
 | 13 | [Deploy for free (Oracle Cloud)](13-deploy-oracle-free.md) | Run it 24/7 on an Always Free VM | 60 min |
 | 14 | [Next level: CDC with Kafka](14-cdc-kafka.md) | Debezium + Kafka + Structured Streaming | 90 min |
@@ -96,7 +104,13 @@ much more. Every file is shown in full, with its path in the heading above it.
 | Python | 3.12 |
 | Java | 17 or 21 |
 
-These versions were current in December 2026. If a newer release changes something,
+These versions were current in December 2026.
+
+> **About the data.** The CMS files are public data from data.cms.gov. All patient
+> data is **synthetic**: generated by the simulator, no real people. The readmission
+> logic is a simplified teaching version of the CMS HRRP methodology (no risk
+> adjustment, no planned-readmission exclusions). Don't use the results to judge real
+> hospitals. If a newer release changes something,
 check [Appendix A](appendix-a-troubleshooting.md) first; most breakages are a renamed
 config property.
 

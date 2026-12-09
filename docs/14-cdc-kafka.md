@@ -14,7 +14,7 @@ Budget extra memory: Kafka and Kafka Connect add about 2 GB.
 Chapter 05's approach has three blind spots:
 
 1. **Hard deletes.** A deleted row simply stops appearing in `SELECT` results.
-2. **Intermediate states.** An order that went `pending → paid → shipped` between two
+2. **Intermediate states.** An encounter that went `admitted → discharged` between two
    runs shows up only as `shipped`.
 3. **Source load.** Every run queries the production database.
 
@@ -24,8 +24,8 @@ Every database writes a **transaction log** (Postgres: the WAL) before changing 
 **Debezium** reads that log and turns each row change into an event:
 
 ```json
-{"before": {"order_id": 42, "status": "paid"},
- "after":  {"order_id": 42, "status": "shipped"},
+{"before": {"encounter_id": 42, "status": "admitted"},
+ "after":  {"encounter_id": 42, "status": "discharged"},
  "op": "u", "ts_ms": 1765290000000, "source": {"lsn": 2840192}}
 ```
 
@@ -35,10 +35,10 @@ Every database writes a **transaction log** (Postgres: the WAL) before changing 
 ```mermaid
 flowchart LR
     PG[(Postgres WAL)] --> DBZ[Debezium<br/>Kafka Connect]
-    DBZ --> K[(Kafka topics<br/>shop.public.orders, ...)]
+    DBZ --> K[(Kafka topics<br/>ehr.public.encounters, ...)]
     K --> SS[Spark Structured Streaming<br/>availableNow]
-    SS --> BR[bronze.cdc_orders]
-    BR --> SV[silver.orders_cdc<br/>MERGE incl. DELETE]
+    SS --> BR[bronze.cdc_encounters]
+    BR --> SV[silver.encounters_cdc<br/>MERGE incl. DELETE]
 ```
 
 ### Streaming, but scheduled
@@ -63,7 +63,7 @@ Debezium needs `wal_level=logical`. Add a `command` to the `source-db` service:
 
 ```bash
 $ docker compose up -d source-db          # recreates the container, data volume kept
-$ docker compose exec source-db psql -U shop -d shop -c "SHOW wal_level"
+$ docker compose exec source-db psql -U ehr -d ehr -c "SHOW wal_level"
 ```
 
 ### 2. Add Kafka and Kafka Connect (Debezium)
@@ -118,22 +118,22 @@ $ curl -s localhost:8083/connector-plugins | grep -o PostgresConnector
 
 ### 3. Register the Postgres connector
 
-Save as `infra/debezium/shop-connector.json`:
+Save as `infra/debezium/ehr-connector.json`:
 
 ```json
 {
-  "name": "shop-connector",
+  "name": "ehr-connector",
   "config": {
     "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
     "plugin.name": "pgoutput",
     "database.hostname": "source-db",
     "database.port": "5432",
-    "database.user": "shop",
-    "database.password": "shop",
-    "database.dbname": "shop",
-    "topic.prefix": "shop",
-    "table.include.list": "public.customers,public.products,public.orders,public.order_items",
-    "slot.name": "shop_slot",
+    "database.user": "ehr",
+    "database.password": "ehr",
+    "database.dbname": "ehr",
+    "topic.prefix": "ehr",
+    "table.include.list": "public.patients,public.encounters",
+    "slot.name": "ehr_slot",
     "publication.autocreate.mode": "filtered",
     "decimal.handling.mode": "string",
     "key.converter": "org.apache.kafka.connect.json.JsonConverter",
@@ -144,6 +144,8 @@ Save as `infra/debezium/shop-connector.json`:
 }
 ```
 
+- `table.include.list` names only the clinical tables. The simulator's `sim_*`
+  bookkeeping tables are never captured.
 - `decimal.handling.mode: string`: by default Debezium encodes `NUMERIC` as base64
   bytes. Strings are far easier to cast.
 - `schemas.enable: false`: plain JSON messages without an embedded schema envelope.
@@ -152,15 +154,15 @@ Save as `infra/debezium/shop-connector.json`:
 
 ```bash
 $ curl -s -X POST -H "Content-Type: application/json" \
-       --data @infra/debezium/shop-connector.json localhost:8083/connectors
-$ curl -s localhost:8083/connectors/shop-connector/status
+       --data @infra/debezium/ehr-connector.json localhost:8083/connectors
+$ curl -s localhost:8083/connectors/ehr-connector/status
 ```
 
 Peek at a topic:
 
 ```bash
 $ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
-    --bootstrap-server kafka:9092 --topic shop.public.orders --from-beginning --max-messages 3
+    --bootstrap-server kafka:9092 --topic ehr.public.encounters --from-beginning --max-messages 3
 ```
 
 ### 4. Stream Kafka into bronze
@@ -192,7 +194,7 @@ from lakehouse.spark import get_spark
 
 BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "localhost:29092")
 CHECKPOINT_DIR = os.getenv("CDC_CHECKPOINT_DIR", os.path.expanduser("~/lakehouse-checkpoints"))
-TOPIC_PREFIX = "shop.public."
+TOPIC_PREFIX = "ehr.public."
 
 # Parse row images as map<string,string>: one schema works for every table,
 # and silver casts each column to its real type.
@@ -298,41 +300,41 @@ def _msg(payload) -> bytearray:
 
 def test_parse_debezium_handles_insert_update_delete(spark):
     msgs = [
-        {"before": None, "after": {"order_id": 1, "status": "pending", "unit_price": "9.99"},
+        {"before": None, "after": {"encounter_id": 1, "status": "admitted", "facility_id": "010001"},
          "op": "c", "ts_ms": 1765290000000, "source": {"lsn": 100}},
-        {"before": None, "after": {"order_id": 1, "status": "paid", "unit_price": "9.99"},
+        {"before": None, "after": {"encounter_id": 1, "status": "discharged", "facility_id": "010001"},
          "op": "u", "ts_ms": 1765290060000, "source": {"lsn": 200}},
-        {"before": {"order_id": 1, "status": None, "unit_price": None}, "after": None,
+        {"before": {"encounter_id": 1, "status": None, "facility_id": None}, "after": None,
          "op": "d", "ts_ms": 1765290120000, "source": {"lsn": 300}},
         None,  # tombstone message that follows a delete
     ]
     raw = spark.createDataFrame(
-        [(_msg(m), "shop.public.orders", 0, i) for i, m in enumerate(msgs)],
+        [(_msg(m), "ehr.public.encounters", 0, i) for i, m in enumerate(msgs)],
         "value binary, topic string, partition int, offset long",
     )
     rows = parse_debezium(raw).orderBy("lsn").collect()
 
     assert [r.op for r in rows] == ["c", "u", "d"]
-    assert rows[0].table_name == "orders"
-    # numbers come through as strings, ready for silver to cast
-    assert rows[1].data["order_id"] == "1" and rows[1].data["status"] == "paid"
-    assert rows[2].data["order_id"] == "1"  # delete keeps the key from "before"
+    assert rows[0].table_name == "encounters"
+    # numbers come through as strings, ready for silver to cast; text keeps leading zeros
+    assert rows[1].data["encounter_id"] == "1" and rows[1].data["facility_id"] == "010001"
+    assert rows[2].data["encounter_id"] == "1"  # delete keeps the key from "before"
 
 
 def test_latest_change_per_key_keeps_last_and_flags_deletes(spark):
     changes = spark.createDataFrame(
-        [("c", 100, {"order_id": "1", "status": "pending", "order_ts": "2026-12-09T10:00:00Z"}),
-         ("u", 200, {"order_id": "1", "status": "paid", "order_ts": "2026-12-09T10:00:00Z"}),
-         ("c", 150, {"order_id": "2", "status": "pending", "order_ts": "2026-12-09T10:05:00Z"}),
-         ("d", 300, {"order_id": "2"})],
+        [("c", 100, {"encounter_id": "1", "status": "admitted", "admit_ts": "2026-12-09T10:00:00Z"}),
+         ("u", 200, {"encounter_id": "1", "status": "discharged", "admit_ts": "2026-12-09T10:00:00Z"}),
+         ("c", 150, {"encounter_id": "2", "status": "admitted", "admit_ts": "2026-12-09T10:05:00Z"}),
+         ("d", 300, {"encounter_id": "2"})],
         "op string, lsn long, data map<string,string>",
     ).withColumn("source_ts", F.current_timestamp())
-    rows = {r.order_id: r for r in latest_change_per_key(changes, "orders", "order_id").collect()}
+    rows = {r.encounter_id: r for r in latest_change_per_key(changes, "encounters", "encounter_id").collect()}
 
-    assert rows[1].status == "paid" and not rows[1].is_deleted
-    assert rows[1].order_ts.year == 2026
+    assert rows[1].status == "discharged" and not rows[1].is_deleted
+    assert rows[1].admit_ts.year == 2026
     assert rows[2].is_deleted
-    assert "THEN DELETE" in merge_sql("silver.orders", "order_id", ["order_id", "status"])
+    assert "THEN DELETE" in merge_sql("silver.encounters_cdc", "encounter_id", ["encounter_id", "status"])
 ```
 
 Run it:
@@ -353,8 +355,10 @@ from pyspark.sql import functions as F
 
 # How to cast each column of the map<string,string> payload, per table
 TYPES = {
-    "orders": {"order_id": "bigint", "customer_id": "bigint", "status": "string",
-               "order_ts": "timestamp", "created_at": "timestamp", "updated_at": "timestamp"},
+    "encounters": {"encounter_id": "bigint", "patient_id": "bigint", "facility_id": "string",
+                   "condition": "string", "primary_dx": "string", "status": "string",
+                   "admit_ts": "timestamp", "discharge_ts": "timestamp",
+                   "discharge_disposition": "string", "updated_at": "timestamp"},
 }
 
 
@@ -388,7 +392,7 @@ def merge_sql(target: str, key: str, columns: list[str]) -> str:
 **`src/lakehouse/jobs/build_silver_cdc.py`**
 
 ```python
-"""(Chapter 14) Apply CDC changes for orders to silver.orders_cdc, deletes included.
+"""(Chapter 14) Apply CDC changes for encounters to silver.encounters_cdc, deletes included.
 
 Run:  python -m lakehouse.jobs.build_silver_cdc
 """
@@ -399,7 +403,7 @@ from lakehouse.spark import get_spark
 from lakehouse.transform.cdc_silver import TYPES, latest_change_per_key, merge_sql
 
 PIPELINE = "silver_cdc"
-TABLE, KEY, TARGET = "orders", "order_id", "silver.orders_cdc"
+TABLE, KEY, TARGET = "encounters", "encounter_id", "silver.encounters_cdc"
 
 
 def main() -> None:
@@ -445,37 +449,39 @@ $ python -m lakehouse.jobs.build_silver_cdc
 ### 6. Prove deletes work
 
 ```bash
-$ docker compose exec source-db psql -U shop -d shop \
-    -c "DELETE FROM order_items WHERE order_id = 1; DELETE FROM orders WHERE order_id = 1;"
+# an encounter "entered in error" is deleted from the EHR
+$ docker compose exec source-db psql -U ehr -d ehr \
+    -c "DELETE FROM encounters WHERE encounter_id = 1"
 $ python -m lakehouse.jobs.ingest_cdc && python -m lakehouse.jobs.build_silver_cdc
 ```
 
 ```python
 from lakehouse.spark import get_spark
 spark = get_spark("explore")
-spark.sql("SELECT op, data FROM bronze.cdc_orders WHERE data['order_id'] = '1'").show(truncate=False)
-spark.sql("SELECT * FROM silver.orders_cdc WHERE order_id = 1").show()   # gone
-spark.sql("SELECT * FROM silver.orders WHERE order_id = 1").show()       # still there (watermark path can't see deletes)
+spark.sql("SELECT op, data FROM bronze.cdc_encounters WHERE data['encounter_id'] = '1'").show(truncate=False)
+spark.sql("SELECT * FROM silver.encounters_cdc WHERE encounter_id = 1").show()  # gone
+spark.sql("SELECT * FROM silver.encounters WHERE encounter_id = 1").show()      # still there (watermark path can't see deletes)
 ```
 
 ## Wiring it into Airflow
 
 Add `KAFKA_BOOTSTRAP: kafka:9092` and `CDC_CHECKPOINT_DIR: /opt/airflow/checkpoints`
 (plus a volume for it) to the `airflow` service, and add `ingest_cdc` and
-`build_silver_cdc` tasks to the DAG. When you're confident, extend `TYPES` to all four
-tables, switch gold to read the `*_cdc` silver tables, and retire `ingest_bronze`.
+`build_silver_cdc` tasks to the DAG. When you're confident, add `patients` to `TYPES`,
+switch gold to read the `*_cdc` silver tables, and retire `ingest_bronze`. (The CMS
+files keep their own ingestion: CDC is for databases, not for published files.)
 
 ## Checkpoint
 
-- `bronze.cdc_orders` contains `r`, `c`, `u` and `d` events.
-- A deleted order disappears from `silver.orders_cdc` but not from the
-  watermark-based `silver.orders`.
+- `bronze.cdc_encounters` contains `r`, `c`, `u` and `d` events.
+- A deleted encounter disappears from `silver.encounters_cdc` but not from the
+  watermark-based `silver.encounters`.
 
 ## Exercises
 
 1. Replication slots hold WAL until consumed. Stop `kafka-connect` for a while,
    generate data, and watch `SELECT * FROM pg_replication_slots` (look at
    `restart_lsn`). Why is an abandoned slot dangerous for a production database?
-2. Generalise `TYPES` and `build_silver_cdc` to all four tables.
+2. Generalise `TYPES` and `build_silver_cdc` to the `patients` table too.
 
 Next: [15 · Scaling to enterprise →](15-scaling-to-enterprise.md)

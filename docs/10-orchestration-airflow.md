@@ -1,8 +1,8 @@
 # 10 · Orchestration with Airflow
 
-> **Goal:** run the pipeline automatically every 30 minutes, with retries, ordering,
-> logs and a UI, plus a simulator that keeps the source busy and a nightly
-> maintenance job.
+> **Goal:** run the pipeline automatically every 30 minutes, check CMS for new files
+> daily, keep the EHR simulator busy, and maintain the tables nightly, with retries,
+> ordering, logs and a UI.
 
 ## Concepts
 
@@ -10,10 +10,30 @@ An **orchestrator** decides *when* jobs run, in *what order*, and what happens w
 they fail. In Airflow you describe a **DAG** (directed acyclic graph) of **tasks** in
 Python:
 
+Four DAGs, each on the schedule its data needs:
+
+| DAG | Schedule | Tasks |
+|---|---|---|
+| `lakehouse_pipeline` | every 30 min | `ingest_bronze → build_silver → build_gold → verify_serving` |
+| `cms_reference` | daily | `download_new_versions → ingest_cms_bronze` |
+| `ehr_simulator` | every 5 min | `generate_activity` (one simulated day while catching up, then a slice of "today") |
+| `lakehouse_maintenance` | nightly | `iceberg_maintenance` |
+
 ```mermaid
 flowchart LR
-    ingest_bronze --> build_silver --> build_gold --> verify_serving
+    subgraph lakehouse_pipeline [every 30 min]
+        ingest_bronze --> build_silver --> build_gold --> verify_serving
+    end
+    subgraph cms_reference [daily]
+        download_new_versions --> ingest_cms_bronze
+    end
+    ingest_cms_bronze -. new snapshot in bronze .-> build_silver
 ```
+
+The two DAGs are connected **through data, not through Airflow**: `cms_reference`
+lands a new snapshot in bronze, and the next `build_silver` run notices it (chapter 06)
+and publishes it. Each DAG stays simple and can fail independently. Airflow also
+supports explicit data-aware scheduling (*assets*); see the exercises.
 
 Key settings you'll use:
 
@@ -66,8 +86,9 @@ RUN apt-get update \
 ENV JAVA_HOME=/usr/lib/jvm/default-java
 
 USER airflow
-# Folder for Spark's downloaded jars (mounted as a volume so they persist)
-RUN mkdir -p /opt/airflow/ivy
+# Folder for Spark's downloaded jars (mounted as a volume so they persist).
+# Group 0 may write: the container can run with your own user id (AIRFLOW_UID).
+RUN mkdir -p /opt/airflow/ivy && chmod -R g+rwX /opt/airflow/ivy
 COPY requirements.txt /tmp/requirements.txt
 # Pin apache-airflow to the image's version so pip can't upgrade/downgrade it
 RUN pip install --no-cache-dir "apache-airflow==${AIRFLOW_VERSION}" -r /tmp/requirements.txt
@@ -100,7 +121,7 @@ default_args = {
 
 with DAG(
     dag_id="lakehouse_pipeline",
-    description="Ingest, clean, model and publish shop data",
+    description="Ingest, clean, model and publish EHR readmission data",
     schedule="*/30 * * * *",          # every 30 minutes
     start_date=datetime(2026, 1, 1),
     catchup=False,                    # don't run all the missed intervals since start_date
@@ -132,17 +153,53 @@ with DAG(
     ingest_bronze >> build_silver >> build_gold >> verify_serving
 ```
 
-**`dags/shop_simulator.py`**
+**`dags/cms_reference.py`**
 
 ```python
-"""Keeps the fake shop busy so the pipeline always has new data to process."""
+"""Daily: check CMS for new versions of the reference files and load them into bronze.
+
+CMS refreshes these datasets a few times a year, so most runs find nothing new
+and finish in seconds - checking often is cheap, and you pick up a new
+release within a day.
+"""
+from datetime import datetime, timedelta
+
+from airflow.providers.standard.operators.bash import BashOperator
+from airflow.sdk import DAG
+
+with DAG(
+    dag_id="cms_reference",
+    schedule="40 6 * * *",            # 06:40 UTC daily
+    start_date=datetime(2026, 1, 1),
+    catchup=False,
+    max_active_runs=1,
+    default_args={"retries": 3, "retry_delay": timedelta(minutes=15)},  # public APIs flake
+    tags=["lakehouse", "cms"],
+) as dag:
+    download = BashOperator(
+        task_id="download_new_versions",
+        bash_command="python -m lakehouse.source.cms",
+        execution_timeout=timedelta(minutes=15),
+    )
+    load_bronze = BashOperator(
+        task_id="ingest_cms_bronze",
+        bash_command="python -m lakehouse.jobs.ingest_cms",
+        execution_timeout=timedelta(minutes=20),
+    )
+    download >> load_bronze
+```
+
+**`dags/ehr_simulator.py`**
+
+```python
+"""Keeps the synthetic EHR busy so the pipeline always has new data to process."""
 from datetime import datetime
 
 from airflow.providers.standard.operators.bash import BashOperator
 from airflow.sdk import DAG
 
 with DAG(
-    dag_id="shop_simulator",
+    dag_id="ehr_simulator",
     schedule="*/5 * * * *",
     start_date=datetime(2026, 1, 1),
     catchup=False,
@@ -151,7 +208,7 @@ with DAG(
 ) as dag:
     BashOperator(
         task_id="generate_activity",
-        bash_command="python -m lakehouse.source.generator --ticks 3",
+        bash_command="python -m lakehouse.source.generator --ticks 1",
     )
 ```
 
@@ -265,6 +322,7 @@ if __name__ == "__main__":
   airflow:
     build: ./infra/airflow
     command: standalone
+    user: "${AIRFLOW_UID:-50000}:0"   # Linux: set AIRFLOW_UID to your `id -u` in .env
     depends_on:
       airflow-db:
         condition: service_healthy
@@ -283,20 +341,22 @@ if __name__ == "__main__":
       S3_ACCESS_KEY: ${S3_ACCESS_KEY}
       S3_SECRET_KEY: ${S3_SECRET_KEY}
       ICEBERG_REST_URI: http://iceberg-rest:8181
-      SOURCE_JDBC_URL: jdbc:postgresql://source-db:5432/shop
-      SOURCE_DSN: postgresql://${SOURCE_USER}:${SOURCE_PASSWORD}@source-db:5432/shop
+      SOURCE_JDBC_URL: jdbc:postgresql://source-db:5432/ehr
+      SOURCE_DSN: postgresql://${SOURCE_USER}:${SOURCE_PASSWORD}@source-db:5432/ehr
       SOURCE_USER: ${SOURCE_USER}
       SOURCE_PASSWORD: ${SOURCE_PASSWORD}
       TRINO_HOST: trino
       TRINO_PORT: "8080"
       SPARK_IVY_DIR: /opt/airflow/ivy
       SPARK_DRIVER_MEMORY: 2g
+      LANDING_DIR: /opt/airflow/landing
     ports:
       - "8080:8080"   # Airflow UI
       - "4040:4040"   # Spark UI of the job currently running
     volumes:
       - ./dags:/opt/airflow/dags
       - ./src:/opt/airflow/src
+      - ./data/landing:/opt/airflow/landing   # CMS files, shared with PyCharm
       - airflow-ivy:/opt/airflow/ivy
       - airflow-logs:/opt/airflow/logs
 ```
@@ -310,12 +370,16 @@ What's going on:
   scheduler, DAG processor, triggerer) in one container. Perfect for learning; in
   production each runs separately.
 - **Postgres metadata DB** (`airflow-db`): Airflow records every run, task state and
-  log pointer there. Separate from the shop's database: platform data and business
+  log pointer there. Separate from the EHR database: platform data and business
   data don't mix.
 - **`SIMPLE_AUTH_MANAGER_ALL_ADMINS`** turns off login. Never do this anywhere
   reachable from a network.
 - **Bind mounts** `./dags` and `./src` mean edits in PyCharm are picked up live
-  without rebuilding the image.
+  without rebuilding the image. `./data/landing` shares the landing zone, so files
+  you downloaded in chapter 04 are already there for the container.
+- **`user: "${AIRFLOW_UID}:0"`**: on **Linux**, the container must run as *your*
+  user id to write into `./data/landing`. Set `AIRFLOW_UID=$(id -u)` in `.env`. On
+  macOS and Windows, Docker Desktop handles this and the default is fine.
 - **Environment variables** override `config.py` defaults with Docker service names
   (`rustfs:9000` instead of `localhost:9000`). Same code, different wiring.
 - **`airflow-ivy` volume** keeps Spark's downloaded jars between runs.
@@ -335,16 +399,18 @@ Open http://localhost:8080.
 
 ### 5. Run it
 
-1. In the DAG list, **unpause** `shop_simulator` (toggle on the left). It starts
-   generating source activity every 5 minutes.
-2. **Unpause** `lakehouse_pipeline`, then click **Trigger** (▶) to run it now instead
+1. In the DAG list, **unpause** `ehr_simulator` (toggle on the left). It starts
+   generating EHR activity every 5 minutes.
+2. **Unpause** `cms_reference` and **Trigger** it. It finds the versions you already
+   downloaded and finishes in seconds. That's the normal case.
+3. **Unpause** `lakehouse_pipeline`, then click **Trigger** (▶) to run it now instead
    of waiting for the next half hour.
-3. Open the run's **Grid** view and watch the four tasks go green. Click a task →
+4. Open the run's **Grid** view and watch the four tasks go green. Click a task →
    **Logs** to see the same `[bronze] …`, `[silver] …`, `[dq] …` output you saw in
    PyCharm.
-4. While `build_silver` is running, open http://localhost:4040: the live Spark UI
+5. While `build_silver` is running, open http://localhost:4040: the live Spark UI
    for that job (jobs, stages, SQL plans). It disappears when the task finishes.
-5. **Unpause** `lakehouse_maintenance`. It runs nightly.
+6. **Unpause** `lakehouse_maintenance`. It runs nightly.
 
 Useful CLI equivalents:
 
@@ -366,7 +432,8 @@ again and click the failed task → **Clear**. Airflow re-runs just that task.
 ## Checkpoint
 
 - `lakehouse_pipeline` runs every 30 minutes and goes green.
-- `shop_simulator` keeps adding data, and each pipeline run ingests some.
+- `ehr_simulator` keeps adding encounters, and each pipeline run ingests some.
+- `cms_reference` runs daily and usually reports "nothing to do".
 - You've read task logs and seen the Spark UI.
 
 ## Exercises
@@ -377,6 +444,10 @@ again and click the failed task → **Clear**. Airflow re-runs just that task.
    Then imagine it posting to Slack.
 3. Split `build_silver` into one task per entity using a loop in the DAG file. What
    do you gain, and what do you pay in JVM start-up time?
+4. **Data-aware scheduling.** Make `ingest_cms_bronze` produce an Airflow
+   **Asset** (`outlets=[Asset("lakehouse://bronze/cms")]`) and give a new DAG
+   `schedule=[Asset(...)]` that runs `build_silver` immediately when new CMS data
+   lands. Check the Airflow docs on *assets* for the current syntax.
 
 ```bash
 $ git add -A && git commit -m "Airflow orchestration"

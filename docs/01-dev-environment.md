@@ -48,13 +48,16 @@ Docker integration, both nice but optional.
 ```bash
 $ mkdir -p ~/projects/lakehouse && cd ~/projects/lakehouse
 $ git init
-$ mkdir -p src/lakehouse/{jobs,transform,quality,ops,source,model} dags tests \
-           infra/{airflow,superset,trino/catalog,source-db}
+$ mkdir -p src/lakehouse/{jobs,transform,quality,ops,source,model} dags tests/fixtures \
+           infra/{airflow,superset,trino/catalog,source-db} data/landing
 $ touch src/lakehouse/__init__.py src/lakehouse/{jobs,transform,quality,ops,source,model}/__init__.py
 ```
 
 > **Windows:** run these in *Git Bash* (installed with Git for Windows), or create
 > the folders in PyCharm with **right-click → New → Directory / Python Package**.
+
+`data/landing/` will hold the raw files downloaded from CMS. It's in `.gitignore`:
+data doesn't belong in git, and the files can always be downloaded again.
 
 Why `src/lakehouse/` and not just loose scripts? It makes `lakehouse` an importable
 package. The same import (`from lakehouse.spark import get_spark`) then works in
@@ -86,6 +89,8 @@ metastore_db/
 derby.log
 # keep real secrets out of git (the tutorial .env is local-only demo values)
 .env.prod
+# downloaded CMS files (re-downloadable, large)
+data/
 ```
 
 ### Local credentials
@@ -98,8 +103,11 @@ S3_ACCESS_KEY=lakeadmin
 S3_SECRET_KEY=lakeadmin-secret
 AWS_REGION=us-east-1
 
-SOURCE_USER=shop
-SOURCE_PASSWORD=shop
+SOURCE_USER=ehr
+SOURCE_PASSWORD=ehr
+
+# Linux only: your user id (run `id -u`), so Airflow can write to ./data/landing
+AIRFLOW_UID=50000
 
 SUPERSET_SECRET_KEY=change-me-to-a-long-random-string
 ```

@@ -30,7 +30,7 @@ def stats(t):
     spark.sql(f"""SELECT '{t}' AS t,
                          (SELECT count(*) FROM {t}.snapshots) AS snapshots,
                          (SELECT count(*) FROM {t}.files)     AS files""").show()
-stats("bronze.orders"); stats("silver.orders")
+stats("bronze.encounters"); stats("silver.encounters")
 ```
 
 ```bash
@@ -42,16 +42,16 @@ don't change, call `spark.catalog.clearCache()` or start a new session.)
 
 ## 2. Recovering from bad data: rollback
 
-Scenario: a bug in a cleaning rule wrote garbage into `silver.orders` an hour ago.
+Scenario: a bug in a cleaning rule wrote garbage into `silver.encounters` an hour ago.
 
 ```python
 spark.sql("""
   SELECT snapshot_id, committed_at, summary['added-records'] AS added
-  FROM silver.orders.snapshots ORDER BY committed_at DESC
+  FROM silver.encounters.snapshots ORDER BY committed_at DESC
 """).show(truncate=False)
 
 # Make the table current again as of a known-good snapshot
-spark.sql("CALL lakehouse.system.rollback_to_snapshot('silver.orders', <good_snapshot_id>)")
+spark.sql("CALL lakehouse.system.rollback_to_snapshot('silver.encounters', <good_snapshot_id>)")
 ```
 
 Rollback is instant: it only moves the table's pointer. But think about the
@@ -75,8 +75,11 @@ This is why bronze is append-only. To rebuild silver and gold after fixing a bug
      through the *fixed* logic. The MERGE guard is `>=`, so a row with the *same*
      `updated_at` is overwritten, which is exactly what makes replays with fixed
      logic work.
-   - **Full rebuild**: `DROP TABLE silver.orders PURGE` (etc.) first, for when the
-     table's *shape* changed.
+   - **Full rebuild**: `DROP TABLE silver.encounters PURGE` (etc.) first, for when
+     the table's *shape* changed.
+
+   CMS silver tables are rebuilt from the newest bronze snapshot whenever their
+   watermark is reset, so the `DELETE` above covers them too.
 4. Run:
 
    ```bash
@@ -88,22 +91,31 @@ This is why bronze is append-only. To rebuild silver and gold after fixing a bug
 
 ## 4. Schema changes in the source
 
-Scenario: the shop adds `loyalty_tier` to `customers`.
+Both sources will change shape eventually. CMS in particular adds, renames and
+reorders columns between releases.
+
+**Scenario A: the EHR adds a column.**
 
 ```bash
-$ docker compose exec source-db psql -U shop -d shop \
-    -c "ALTER TABLE customers ADD COLUMN loyalty_tier TEXT DEFAULT 'basic'"
+$ docker compose exec source-db psql -U ehr -d ehr \
+    -c "ALTER TABLE patients ADD COLUMN preferred_language TEXT DEFAULT 'en'"
 ```
 
 The next `ingest_bronze` fails with an error about too many data columns: bronze's
-schema doesn't have the column. Decide **deliberately** how each layer should react:
+schema doesn't have the column.
 
-- **Bronze** should accept new columns automatically. It's raw and you never want
-  ingestion to stop over an additive change. Allow it once per table, and add
+**Scenario B: CMS adds a column** to the hospitals file in its next release. Same
+error, this time in `ingest_cms`.
+
+Decide **deliberately** how each layer should react:
+
+- **Bronze** should accept new columns automatically. It's raw, and you never want
+  ingestion to stop over an additive change. Allow it per table, and add
   `mergeSchema` to the append in `ops/tables.py`:
 
   ```python
-  spark.sql("ALTER TABLE bronze.customers SET TBLPROPERTIES ('write.spark.accept-any-schema'='true')")
+  for t in ["bronze.patients", "bronze.encounters", "bronze.cms_hospitals", "bronze.cms_hrrp"]:
+      spark.sql(f"ALTER TABLE {t} SET TBLPROPERTIES ('write.spark.accept-any-schema'='true')")
   ```
 
   ```python
@@ -111,34 +123,38 @@ schema doesn't have the column. Decide **deliberately** how each layer should re
   df.writeTo(name).option("mergeSchema", "true").append()
   ```
 
-- **Silver and gold** are contracts with downstream users. New columns should be
-  added on purpose: `ALTER TABLE silver.customers ADD COLUMN loyalty_tier STRING`,
-  plus a cleaning rule and a test. Until then, the column waits in bronze, which is
-  harmless.
+- **Silver and gold** are contracts with downstream users. They select explicit
+  columns (look at `clean_hospitals`), so a new source column simply waits in bronze
+  until you add it on purpose: `ALTER TABLE silver.patients ADD COLUMN
+  preferred_language STRING`, plus a cleaning rule and a test.
 
-**Removed or renamed** source columns are breaking changes: your cleaning code will
-fail on a missing column. That's the right outcome. Fix forward, replay from bronze.
+**Renamed or removed** columns are breaking changes. For CMS, `first_present(...)` in
+`cms_cleaning.py` absorbs known renames. For anything else the job fails on a missing
+column, which is the right outcome: fix forward, then replay from bronze.
 
 ## 5. Write-audit-publish (preview)
 
-In chapter 07, checks run after the MERGE, so for a moment bad data is visible. The
+In chapter 07, checks run after the write, so for a moment bad data is visible. The
 **write-audit-publish** (WAP) pattern fixes this with Iceberg **branches**: write to
 a hidden branch, run checks against it, and only then publish to `main`:
 
 ```python
-spark.sql("ALTER TABLE silver.orders SET TBLPROPERTIES ('write.wap.enabled'='true')")
-spark.sql("ALTER TABLE silver.orders CREATE BRANCH IF NOT EXISTS audit")
+spark.sql("ALTER TABLE silver.hospitals SET TBLPROPERTIES ('write.wap.enabled'='true')")
+spark.sql("ALTER TABLE silver.hospitals CREATE BRANCH IF NOT EXISTS audit")
 
 spark.conf.set("spark.wap.branch", "audit")       # writes now go to the audit branch
-# ... MERGE into silver.orders as usual ...
-audited = spark.read.option("branch", "audit").table("silver.orders")
-# ... run_checks(spark, "silver.orders", audited, checks) ...
+# ... write the new CMS snapshot into silver.hospitals as usual ...
+audited = spark.read.option("branch", "audit").table("silver.hospitals")
+# ... run_checks(spark, "silver.hospitals", audited, checks) ...
 spark.conf.unset("spark.wap.branch")
-spark.sql("CALL lakehouse.system.fast_forward('silver.orders', 'main', 'audit')")  # publish
+spark.sql("CALL lakehouse.system.fast_forward('silver.hospitals', 'main', 'audit')")  # publish
 ```
 
-Readers on `main` never see unaudited data. Try converting `build_silver` to this
-pattern as an advanced exercise.
+Readers on `main` never see unaudited data. That fits CMS snapshots especially well:
+a broken release file never reaches the dashboards. Try converting `build_cms` in
+`build_silver.py` to this pattern as an advanced exercise. (WAP works with writes
+that append to or modify the table, like MERGE and INSERT OVERWRITE. Check the
+Iceberg docs for how `createOrReplace` behaves on a branch.)
 
 ## 6. Knowing when something's wrong
 
@@ -149,6 +165,7 @@ pattern as an advanced exercise.
 | Data quality | `ops.dq_results` dashboard | Any `error`; `warn` counts trending up |
 | Quarantine volume | `quarantine.*` | Sudden spike = a source changed |
 | Volume | Rows per run in bronze snapshots | Zero rows for hours = source or ingestion broken |
+| CMS staleness | `max(cms_version)` in silver | Older than ~6 months = the download or the API changed |
 | Run duration | Airflow task durations (Gantt view) | Creeping up = compaction not running or data growing |
 
 ## 7. Backups

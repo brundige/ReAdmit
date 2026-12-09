@@ -10,7 +10,7 @@
 Lakehouse data lives in **object storage** (Amazon S3, Azure Blob, Google Cloud
 Storage). It's cheap, effectively unlimited and highly durable. You store
 *objects* (files) in *buckets*, addressed by keys like
-`s3://warehouse/silver/orders/data/00001.parquet`.
+`s3://warehouse/silver/encounters/data/00001.parquet`.
 
 Locally we use **RustFS**, an open-source server that speaks the S3 API, so our code
 is identical to what would run against real S3.
@@ -26,7 +26,7 @@ transactions, and readers can see half-written data. **Apache Iceberg** adds a
 metadata layer:
 
 ```text
-s3://warehouse/silver/orders/
+s3://warehouse/silver/encounters/
 ├── metadata/
 │   ├── v3.metadata.json      ← schema, partitioning, list of snapshots
 │   ├── snap-...avro          ← manifest list: which manifests make up a snapshot
@@ -41,7 +41,7 @@ reads and time travel (older snapshots are still there).
 
 ### The catalog
 
-Something has to store *"table `silver.orders` → its current metadata file is
+Something has to store *"table `silver.encounters` → its current metadata file is
 `v3.metadata.json`"* and perform that atomic swap. That's the **catalog**. Spark and
 Trino both talk to the same catalog, so they always agree on what the tables are.
 

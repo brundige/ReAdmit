@@ -73,7 +73,7 @@ services:
   source-db:
     image: postgres:17
     environment:
-      POSTGRES_DB: shop
+      POSTGRES_DB: ehr
       POSTGRES_USER: ${SOURCE_USER}
       POSTGRES_PASSWORD: ${SOURCE_PASSWORD}
     ports:
@@ -82,7 +82,7 @@ services:
       - source-db-data:/var/lib/postgresql/data
       - ./infra/source-db:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${SOURCE_USER} -d shop"]
+      test: ["CMD-SHELL", "pg_isready -U ${SOURCE_USER} -d ehr"]
       interval: 5s
       retries: 10
 
@@ -103,6 +103,7 @@ services:
   airflow:
     build: ./infra/airflow
     command: standalone
+    user: "${AIRFLOW_UID:-50000}:0"   # Linux: set AIRFLOW_UID to your `id -u` in .env
     depends_on:
       airflow-db:
         condition: service_healthy
@@ -121,20 +122,22 @@ services:
       S3_ACCESS_KEY: ${S3_ACCESS_KEY}
       S3_SECRET_KEY: ${S3_SECRET_KEY}
       ICEBERG_REST_URI: http://iceberg-rest:8181
-      SOURCE_JDBC_URL: jdbc:postgresql://source-db:5432/shop
-      SOURCE_DSN: postgresql://${SOURCE_USER}:${SOURCE_PASSWORD}@source-db:5432/shop
+      SOURCE_JDBC_URL: jdbc:postgresql://source-db:5432/ehr
+      SOURCE_DSN: postgresql://${SOURCE_USER}:${SOURCE_PASSWORD}@source-db:5432/ehr
       SOURCE_USER: ${SOURCE_USER}
       SOURCE_PASSWORD: ${SOURCE_PASSWORD}
       TRINO_HOST: trino
       TRINO_PORT: "8080"
       SPARK_IVY_DIR: /opt/airflow/ivy
       SPARK_DRIVER_MEMORY: 2g
+      LANDING_DIR: /opt/airflow/landing
     ports:
       - "8080:8080"   # Airflow UI
       - "4040:4040"   # Spark UI of the job currently running
     volumes:
       - ./dags:/opt/airflow/dags
       - ./src:/opt/airflow/src
+      - ./data/landing:/opt/airflow/landing   # CMS files, shared with PyCharm
       - airflow-ivy:/opt/airflow/ivy
       - airflow-logs:/opt/airflow/logs
 
@@ -234,13 +237,15 @@ lakehouse/
 ├── docker-compose.yml
 ├── docker-compose.prod.yml
 ├── requirements.txt
+├── data/landing/cms/{hospitals,hrrp}/<version>/   (downloaded, git-ignored)
 ├── dags/
 │   ├── lakehouse_maintenance.py
 │   ├── lakehouse_pipeline.py
-│   └── shop_simulator.py
+│   ├── cms_reference.py
+│   └── ehr_simulator.py
 ├── infra/
 │   ├── airflow/{Dockerfile, requirements.txt}
-│   ├── debezium/shop-connector.json        (chapter 14)
+│   ├── debezium/ehr-connector.json         (chapter 14)
 │   ├── source-db/01_schema.sql
 │   ├── superset/Dockerfile
 │   └── trino/{catalog/lakehouse.properties, jvm.config}
@@ -250,6 +255,7 @@ lakehouse/
 │   ├── jobs/
 │   │   ├── bootstrap.py
 │   │   ├── ingest_bronze.py
+│   │   ├── ingest_cms.py
 │   │   ├── build_silver.py
 │   │   ├── build_gold.py
 │   │   ├── verify_serving.py
@@ -259,11 +265,14 @@ lakehouse/
 │   ├── model/star.py
 │   ├── ops/{tables.py, watermarks.py}
 │   ├── quality/{checks.py, silver_checks.py}
-│   ├── source/generator.py
-│   └── transform/{cleaning.py, cdc_silver.py}
+│   ├── source/{cms.py, simulation.py, generator.py}
+│   └── transform/{cleaning.py, cms_cleaning.py, cdc_silver.py}
 └── tests/
     ├── conftest.py
+    ├── fixtures/{hospitals_sample.csv, hrrp_sample.csv}
+    ├── test_simulation.py
     ├── test_cleaning.py
+    ├── test_cms_cleaning.py
     ├── test_checks.py
     ├── test_star.py
     └── test_cdc.py
@@ -276,7 +285,7 @@ lakehouse/
 | http://localhost:9001 | RustFS console | `lakeadmin` / `lakeadmin-secret` |
 | `localhost:9000` | S3 API | same |
 | http://localhost:8181 | Iceberg REST catalog | — |
-| `localhost:5433` | Source Postgres | `shop` / `shop`, db `shop` |
+| `localhost:5433` | EHR Postgres | `ehr` / `ehr`, db `ehr` |
 | http://localhost:8080 | Airflow | none (local only) |
 | http://localhost:4040 | Spark UI (while a task runs) | — |
 | http://localhost:8081 | Trino UI | any username |
@@ -298,7 +307,9 @@ docker stats                               # live CPU / memory per container
 
 # --- jobs (from PyCharm's terminal, with .venv active) ----------------------
 python -m lakehouse.jobs.bootstrap
-python -m lakehouse.source.generator --ticks 10
+python -m lakehouse.source.cms                       # check CMS, download new versions
+python -m lakehouse.jobs.ingest_cms                  # landing zone -> bronze
+python -m lakehouse.source.generator --ticks 10      # 10 simulated days
 python -m lakehouse.jobs.ingest_bronze
 python -m lakehouse.jobs.build_silver
 python -m lakehouse.jobs.build_gold
@@ -316,7 +327,7 @@ docker compose exec airflow airflow dags trigger lakehouse_pipeline
 docker compose exec airflow airflow tasks test lakehouse_pipeline build_silver
 
 # --- SQL shells ------------------------------------------------------------
-docker compose exec source-db psql -U shop -d shop
+docker compose exec source-db psql -U ehr -d ehr
 docker compose exec trino trino --catalog lakehouse
 ```
 
@@ -324,27 +335,27 @@ docker compose exec trino trino --catalog lakehouse
 
 ```sql
 -- inspect
-SELECT * FROM silver.orders.snapshots;
-SELECT * FROM silver.orders.history;
-SELECT file_path, record_count, file_size_in_bytes FROM silver.orders.files;
-SELECT * FROM silver.orders.partitions;
-DESCRIBE TABLE EXTENDED silver.orders;
+SELECT * FROM silver.encounters.snapshots;
+SELECT * FROM silver.encounters.history;
+SELECT file_path, record_count, file_size_in_bytes FROM silver.encounters.files;
+SELECT * FROM silver.encounters.partitions;
+DESCRIBE TABLE EXTENDED silver.encounters;
 
 -- time travel
-SELECT * FROM silver.orders VERSION AS OF <snapshot_id>;
-SELECT * FROM silver.orders TIMESTAMP AS OF '2026-12-09 12:00:00';
+SELECT * FROM silver.encounters VERSION AS OF <snapshot_id>;
+SELECT * FROM silver.encounters TIMESTAMP AS OF '2026-12-09 12:00:00';
 
 -- recover
-CALL lakehouse.system.rollback_to_snapshot('silver.orders', <snapshot_id>);
+CALL lakehouse.system.rollback_to_snapshot('silver.encounters', <snapshot_id>);
 
 -- maintain
-CALL lakehouse.system.rewrite_data_files(table => 'silver.orders');
-CALL lakehouse.system.expire_snapshots(table => 'silver.orders', older_than => TIMESTAMP '2026-12-01 00:00:00');
-CALL lakehouse.system.remove_orphan_files(table => 'silver.orders');
+CALL lakehouse.system.rewrite_data_files(table => 'silver.encounters');
+CALL lakehouse.system.expire_snapshots(table => 'silver.encounters', older_than => TIMESTAMP '2026-12-01 00:00:00');
+CALL lakehouse.system.remove_orphan_files(table => 'silver.encounters');
 
 -- evolve
-ALTER TABLE silver.customers ADD COLUMN loyalty_tier STRING;
-ALTER TABLE gold.fct_order_items REPLACE PARTITION FIELD months(order_ts) WITH days(order_ts);
+ALTER TABLE silver.patients ADD COLUMN preferred_language STRING;
+ALTER TABLE gold.fct_encounters REPLACE PARTITION FIELD months(admit_ts) WITH days(admit_ts);
 ```
 
 ## Further reading
@@ -356,3 +367,5 @@ ALTER TABLE gold.fct_order_items REPLACE PARTITION FIELD months(order_ts) WITH d
 - Trino Iceberg connector: trino.io/docs/current/connector/iceberg.html
 - *The Data Warehouse Toolkit* (Kimball & Ross): the classic on dimensional modeling
 - *Fundamentals of Data Engineering* (Reis & Housley): the big picture
+- CMS Provider Data Catalog: data.cms.gov/provider-data (Hospitals topic, data dictionary PDF)
+- CMS HRRP program and methodology pages: cms.gov (search "Hospital Readmissions Reduction Program")

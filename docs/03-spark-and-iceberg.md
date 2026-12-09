@@ -44,18 +44,22 @@ import os
 from dataclasses import dataclass, field
 
 # Name of the Iceberg catalog inside Spark. Tables are addressed as
-# lakehouse.<namespace>.<table>, e.g. lakehouse.silver.orders
+# lakehouse.<namespace>.<table>, e.g. lakehouse.silver.encounters
 CATALOG = "lakehouse"
 
 # The medallion layers (Iceberg "namespaces", similar to schemas/databases)
 NAMESPACES = ["bronze", "silver", "gold", "quarantine", "ops"]
 
-# Source tables we ingest, mapped to their primary key column(s)
+# Tables we ingest from the (synthetic) patient-records database, mapped to their primary key
 SOURCE_TABLES = {
-    "customers": ["customer_id"],
-    "products": ["product_id"],
-    "orders": ["order_id"],
-    "order_items": ["order_item_id"],
+    "patients": ["patient_id"],
+    "encounters": ["encounter_id"],
+}
+
+# Real public reference data from CMS (data.cms.gov/provider-data), by dataset id
+CMS_DATASETS = {
+    "hospitals": "xubh-q36u",  # Hospital General Information (one row per hospital)
+    "hrrp": "9n3s-kdb3",       # Hospital Readmissions Reduction Program (hospital x condition)
 }
 
 
@@ -75,13 +79,16 @@ class Settings:
     catalog_uri: str = field(default_factory=lambda: _env("ICEBERG_REST_URI", "http://localhost:8181"))
     warehouse: str = field(default_factory=lambda: _env("ICEBERG_WAREHOUSE", "s3://warehouse/"))
 
-    # Source OLTP database (Postgres)
+    # Source OLTP database (Postgres) - the synthetic patient-records system
     source_jdbc_url: str = field(
-        default_factory=lambda: _env("SOURCE_JDBC_URL", "jdbc:postgresql://localhost:5433/shop"))
+        default_factory=lambda: _env("SOURCE_JDBC_URL", "jdbc:postgresql://localhost:5433/ehr"))
     source_dsn: str = field(
-        default_factory=lambda: _env("SOURCE_DSN", "postgresql://shop:shop@localhost:5433/shop"))
-    source_user: str = field(default_factory=lambda: _env("SOURCE_USER", "shop"))
-    source_password: str = field(default_factory=lambda: _env("SOURCE_PASSWORD", "shop"))
+        default_factory=lambda: _env("SOURCE_DSN", "postgresql://ehr:ehr@localhost:5433/ehr"))
+    source_user: str = field(default_factory=lambda: _env("SOURCE_USER", "ehr"))
+    source_password: str = field(default_factory=lambda: _env("SOURCE_PASSWORD", "ehr"))
+
+    # Landing zone: raw files downloaded from CMS, kept exactly as received
+    landing_dir: str = field(default_factory=lambda: _env("LANDING_DIR", os.path.abspath("data/landing")))
 
     # Trino (serving layer)
     trino_host: str = field(default_factory=lambda: _env("TRINO_HOST", "localhost"))
@@ -157,7 +164,7 @@ def get_spark(app_name: str) -> SparkSession:
         .config(f"{cat}.s3.access-key-id", settings.s3_access_key)
         .config(f"{cat}.s3.secret-access-key", settings.s3_secret_key)
         .config(f"{cat}.client.region", settings.s3_region)
-        # Make "lakehouse" the default catalog so we can write silver.orders
+        # Make "lakehouse" the default catalog so we can write silver.encounters
         .config("spark.sql.defaultCatalog", CATALOG)
         # --- sensible defaults for a single machine ----------------------
         .config("spark.sql.session.timeZone", "UTC")
@@ -178,7 +185,7 @@ The settings that matter most:
 | `...type = rest`, `...uri` | It's a REST catalog at `localhost:8181` |
 | `...io-impl = S3FileIO` | Iceberg's own S3 client reads/writes data and metadata files |
 | `...s3.endpoint`, `...s3.path-style-access` | Point that client at RustFS instead of AWS |
-| `spark.sql.defaultCatalog = lakehouse` | Lets you write `silver.orders` instead of `lakehouse.silver.orders` |
+| `spark.sql.defaultCatalog = lakehouse` | Lets you write `silver.encounters` instead of `lakehouse.silver.encounters` |
 | `spark.sql.session.timeZone = UTC` | Timestamps are interpreted and displayed in UTC, never your laptop's zone |
 | `spark.sql.shuffle.partitions = 8` | The default (200) is tuned for clusters; on a laptop it creates hundreds of tiny tasks |
 

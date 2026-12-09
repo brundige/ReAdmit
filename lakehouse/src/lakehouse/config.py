@@ -1,25 +1,29 @@
 """Central configuration for every job.
 
 Values come from environment variables so the same code runs:
-  *  laptop (PyCharm)      -> talks to services via localhost ports
+  * on your laptop (PyCharm)      -> talks to services via localhost ports
   * inside the Airflow container  -> talks to services via Docker service names
 """
 import os
 from dataclasses import dataclass, field
 
 # Name of the Iceberg catalog inside Spark. Tables are addressed as
-# lakehouse.<namespace>.<table>, e.g. lakehouse.silver.orders
+# lakehouse.<namespace>.<table>, e.g. lakehouse.silver.encounters
 CATALOG = "lakehouse"
 
 # The medallion layers (Iceberg "namespaces", similar to schemas/databases)
 NAMESPACES = ["bronze", "silver", "gold", "quarantine", "ops"]
 
-# Source tables we ingest, mapped to their primary key column(s)
+# Tables we ingest from the (synthetic) patient-records database, mapped to their primary key
 SOURCE_TABLES = {
-    "customers": ["customer_id"],
-    "products": ["product_id"],
-    "orders": ["order_id"],
-    "order_items": ["order_item_id"],
+    "patients": ["patient_id"],
+    "encounters": ["encounter_id"],
+}
+
+# Real public reference data from CMS (data.cms.gov/provider-data), by dataset id
+CMS_DATASETS = {
+    "hospitals": "xubh-q36u",  # Hospital General Information (one row per hospital)
+    "hrrp": "9n3s-kdb3",       # Hospital Readmissions Reduction Program (hospital x condition)
 }
 
 
@@ -39,13 +43,16 @@ class Settings:
     catalog_uri: str = field(default_factory=lambda: _env("ICEBERG_REST_URI", "http://localhost:8181"))
     warehouse: str = field(default_factory=lambda: _env("ICEBERG_WAREHOUSE", "s3://warehouse/"))
 
-    # Source OLTP database (Postgres)
+    # Source OLTP database (Postgres) - the synthetic patient-records system
     source_jdbc_url: str = field(
-        default_factory=lambda: _env("SOURCE_JDBC_URL", "jdbc:postgresql://localhost:5433/shop"))
+        default_factory=lambda: _env("SOURCE_JDBC_URL", "jdbc:postgresql://localhost:5433/ehr"))
     source_dsn: str = field(
-        default_factory=lambda: _env("SOURCE_DSN", "postgresql://shop:shop@localhost:5433/shop"))
-    source_user: str = field(default_factory=lambda: _env("SOURCE_USER", "shop"))
-    source_password: str = field(default_factory=lambda: _env("SOURCE_PASSWORD", "shop"))
+        default_factory=lambda: _env("SOURCE_DSN", "postgresql://ehr:ehr@localhost:5433/ehr"))
+    source_user: str = field(default_factory=lambda: _env("SOURCE_USER", "ehr"))
+    source_password: str = field(default_factory=lambda: _env("SOURCE_PASSWORD", "ehr"))
+
+    # Landing zone: raw files downloaded from CMS, kept exactly as received
+    landing_dir: str = field(default_factory=lambda: _env("LANDING_DIR", os.path.abspath("data/landing")))
 
     # Trino (serving layer)
     trino_host: str = field(default_factory=lambda: _env("TRINO_HOST", "localhost"))

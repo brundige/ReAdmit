@@ -73,8 +73,9 @@ hip/knee replacement.
 - [x] Lakehouse namespaces: `bronze`, `silver`, `gold`, `quarantine`, `ops`
 - [x] CMS downloader that only fetches new versions of each dataset
 - [x] EHR source schema and simulator
-- [ ] Bronze ingestion
-- [ ] Silver cleaning and data quality checks
+- [x] Bronze ingestion: incremental EHR extracts (watermarks) and versioned CMS snapshots
+- [x] Silver cleaning: deduplicated, typed `patients`, `encounters`, `hospitals` and `hrrp`
+- [ ] Silver data quality checks and quarantine
 - [ ] Gold star schema and readmission marts
 - [ ] AI forecasting of readmission rates, penalty risk, volume and length of stay
 - [ ] Trino serving, Airflow orchestration and dashboards
@@ -95,7 +96,15 @@ export PYTHONPATH=src
 python -m lakehouse.jobs.bootstrap              # create the lakehouse namespaces
 python -m lakehouse.source.cms                  # download the CMS datasets
 python -m lakehouse.source.generator --ticks 365  # simulate a year of EHR history
+
+python -m lakehouse.jobs.ingest_bronze          # EHR tables -> bronze (incremental)
+python -m lakehouse.jobs.ingest_cms             # CMS files -> bronze.cms_*
+python -m lakehouse.jobs.build_silver           # bronze -> silver
+pytest tests                                    # unit tests
 ```
+
+Run the commands from the `lakehouse/` folder. Don't start a job while another
+run of the same job is still going.
 
 | Service | URL |
 |---|---|

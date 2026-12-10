@@ -31,7 +31,7 @@ services:
       - rustfs
     environment:
       <<: *s3-env
-    entrypoint: ["/bin/sh", "-c"]
+    entrypoint: [ "/bin/sh", "-c" ]
     command:
       - |
         until aws --endpoint-url http://rustfs:9000 s3 ls >/dev/null 2>&1; do
@@ -60,6 +60,24 @@ services:
     volumes:
       - iceberg-catalog:/catalog
 
+# ---------------------------------------------------------- source system
+  source-db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: ehr
+      POSTGRES_USER: ${SOURCE_USER}
+      POSTGRES_PASSWORD: ${SOURCE_PASSWORD}
+    ports:
+      - "5433:5432"
+    volumes:
+      - source-db-data:/var/lib/postgresql/data
+      - ./infra/source-db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SOURCE_USER} -d ehr"]
+      interval: 5s
+      retries: 10
+
 volumes:
+  source-db-data:
   rustfs-data:
   iceberg-catalog:

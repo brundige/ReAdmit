@@ -30,7 +30,7 @@ import requests
 from lakehouse.config import CMS_DATASETS, settings
 
 METASTORE = "https://data.cms.gov/provider-data/api/1/metastore/schemas/dataset/items/{id}"
-HEADERS = {"User-Agent": "lakehouse-tutorial/1.0 (learning project)"}
+HEADERS = {"User-Agent": "readmit-pipeline/1.0"}
 
 # One session for all calls: reuses connections and sends HEADERS every time
 _session = requests.Session()

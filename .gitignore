@@ -9,5 +9,7 @@ derby.log
 # keep credentials out of git; copy lakehouse/.env.example to lakehouse/.env
 .env
 .env.prod
-spark-lakehouse-tutorial/# downloaded CMS files (re-downloadable, large)
+# downloaded CMS files (re-downloadable, large)
 data/
+# local notes (not part of the project)
+docs/

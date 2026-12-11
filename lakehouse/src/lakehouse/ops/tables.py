@@ -38,7 +38,10 @@ def merge_upsert(df: DataFrame, name: str, keys: list[str],
         append(df, name, partition_by)
         return
 
-    df.createOrReplaceTempView("_staged")
+    # localCheckpoint() materialises the batch and cuts its lineage: on Spark 4.1 a
+    # temp view over a DataFrame read from an Iceberg table keeps a TableReference
+    # that Iceberg's MERGE rewrite can't plan ("No plan for TableReference").
+    df.localCheckpoint().createOrReplaceTempView("_staged")
     on = " AND ".join(f"t.{k} = s.{k}" for k in keys)
     spark.sql(f"""
         MERGE INTO {name} t

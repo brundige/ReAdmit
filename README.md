@@ -63,8 +63,8 @@ hip/knee replacement.
 | Processing | Apache Spark 4.1 (PySpark) |
 | Source database | PostgreSQL 17 |
 | AI forecasting *(planned)* | Spark MLlib / Python ML on gold-layer features |
-| Serving *(planned)* | Trino |
-| Orchestration *(planned)* | Apache Airflow |
+| Serving | Trino |
+| Orchestration | Apache Airflow 3 |
 | Dashboards *(planned)* | Apache Superset |
 
 ## Status
@@ -75,10 +75,13 @@ hip/knee replacement.
 - [x] EHR source schema and simulator
 - [x] Bronze ingestion: incremental EHR extracts (watermarks) and versioned CMS snapshots
 - [x] Silver cleaning: deduplicated, typed `patients`, `encounters`, `hospitals` and `hrrp`
-- [ ] Silver data quality checks and quarantine
-- [ ] Gold star schema and readmission marts
+- [x] Silver data quality checks (results in `ops.dq_results`) and quarantine of rejected rows
+- [x] Gold star schema (`dim_*`, `fct_encounters`) and `mart_readmissions` next to CMS figures
+- [x] Trino serving layer over the same Iceberg tables
+- [x] Airflow orchestration: pipeline every 30 min, daily CMS check, EHR simulator, nightly Iceberg maintenance
+- [ ] Simulator fix: background returns currently inflate observed readmission rates vs. CMS
 - [ ] AI forecasting of readmission rates, penalty risk, volume and length of stay
-- [ ] Trino serving, Airflow orchestration and dashboards
+- [ ] Dashboards
 
 ## Getting started
 
@@ -87,7 +90,7 @@ Requires Docker, Python 3.12 and Java 17+.
 ```bash
 cd lakehouse
 cp .env.example .env                  # local-only credentials
-docker compose up -d --wait           # RustFS, Iceberg REST catalog, Postgres EHR
+docker compose up -d --wait           # storage, catalog, Postgres EHR, Trino, Airflow
 
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
@@ -99,29 +102,43 @@ python -m lakehouse.source.generator --ticks 365  # simulate a year of EHR histo
 
 python -m lakehouse.jobs.ingest_bronze          # EHR tables -> bronze (incremental)
 python -m lakehouse.jobs.ingest_cms             # CMS files -> bronze.cms_*
-python -m lakehouse.jobs.build_silver           # bronze -> silver
+python -m lakehouse.jobs.build_silver           # bronze -> silver (+ data quality checks)
+python -m lakehouse.jobs.build_gold             # silver -> gold star schema + mart
+python -m lakehouse.jobs.verify_serving         # check Trino sees fresh gold data
 pytest tests                                    # unit tests
 ```
 
 Run the commands from the `lakehouse/` folder. Don't start a job while another
-run of the same job is still going.
+run of the same job is still going. Once the stack is up, Airflow runs the same
+jobs on a schedule; DAGs start paused, so switch them on in the Airflow UI.
 
 | Service | URL |
 |---|---|
 | RustFS console | http://localhost:9001 |
 | Iceberg REST catalog | http://localhost:8181 |
 | EHR database | `localhost:5433`, database `ehr` |
+| Trino | `localhost:8081`, catalog `lakehouse` |
+| Airflow UI | http://localhost:8080 |
+| Spark UI (while a job runs) | http://localhost:4040 |
 
 ## Layout
 
 ```
 lakehouse/
   docker-compose.yml     local stack
-  infra/source-db/       EHR schema (runs on first Postgres start)
+  dags/                  Airflow DAGs
+  infra/
+    source-db/           EHR schema (runs on first Postgres start)
+    trino/               Trino Iceberg catalog
+    airflow/             Airflow image with Java + Spark
   src/lakehouse/
     config.py            catalog, namespaces, CMS dataset ids
     spark.py             Spark session wired to Iceberg + RustFS
-    jobs/                pipeline jobs
+    jobs/                pipeline jobs (bronze, silver, gold, serving check, maintenance)
     source/              CMS downloader, EHR simulator
-  tests/
+    transform/           cleaning rules (pure functions)
+    model/               gold star schema
+    quality/             data quality checks
+    ops/                 table and watermark helpers
+  tests/                 unit tests with small fixtures
 ```

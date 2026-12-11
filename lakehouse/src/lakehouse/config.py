@@ -63,7 +63,7 @@ class Settings:
     spark_driver_memory: str = field(default_factory=lambda: _env("SPARK_DRIVER_MEMORY", "2g"))
     ivy_dir: str = field(default_factory=lambda: _env("SPARK_IVY_DIR", os.path.expanduser("~/.ivy2")))
 
-    # Ingestion: ignore source rows changed in the last N seconds (see chapter 05)
+    # Ingestion: ignore source rows changed in the last N seconds (see ingest_bronze.upper_bound)
     ingest_lag_seconds: int = field(default_factory=lambda: int(_env("INGEST_LAG_SECONDS", "60")))
 
 

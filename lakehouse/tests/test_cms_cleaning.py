@@ -3,7 +3,7 @@ from pathlib import Path
 
 from pyspark.sql import functions as F
 
-from lakehouse.jobs import normalize_columns, read_snapshot
+from lakehouse.jobs.ingest_cms import normalize_columns, read_snapshot
 from lakehouse.transform.cms_cleaning import clean_hospitals, clean_hrrp
 
 FIXTURES = Path(__file__).parent / "fixtures"

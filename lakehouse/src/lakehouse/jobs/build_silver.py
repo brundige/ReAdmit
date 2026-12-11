@@ -5,7 +5,7 @@ EHR entities (patients, encounters) are processed incrementally:
   2. keep the latest version per primary key
   3. clean + validate -> valid rows and rejected rows
   4. MERGE valid rows into silver.<entity>, append rejects to quarantine.<entity>
-  5. run data-quality checks on the silver table (chapter 07)
+  5. run data-quality checks on the silver table (quality/silver_checks.py)
   6. advance the watermark
 
 CMS reference data (hospitals, hrrp) arrives as full snapshots, so silver

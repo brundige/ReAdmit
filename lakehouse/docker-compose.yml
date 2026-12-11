@@ -60,7 +60,7 @@ services:
     volumes:
       - iceberg-catalog:/catalog
 
-# ---------------------------------------------------------- source system
+  # ---------------------------------------------------------- source system
   source-db:
     image: postgres:17
     environment:
@@ -73,11 +73,81 @@ services:
       - source-db-data:/var/lib/postgresql/data
       - ./infra/source-db:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${SOURCE_USER} -d ehr"]
+      test: [ "CMD-SHELL", "pg_isready -U ${SOURCE_USER} -d ehr" ]
       interval: 5s
       retries: 10
 
+  # ----------------------------------------------------------------- serving
+  trino:
+    image: trinodb/trino:481
+    depends_on:
+      - iceberg-rest
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./infra/trino/catalog:/etc/trino/catalog:ro
+
+  # ----------------------------------------------------------- orchestration
+  airflow-db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+    volumes:
+      - airflow-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U airflow -d airflow" ]
+      interval: 5s
+      retries: 10
+
+  airflow:
+    build: ./infra/airflow
+    command: standalone
+    user: "${AIRFLOW_UID:-50000}:0"   # Linux: set AIRFLOW_UID to your `id -u` in .env
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      source-db:
+        condition: service_healthy
+    environment:
+      <<: *s3-env
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"   # no login, local dev only
+      AIRFLOW__CORE__PARALLELISM: "2"                         # at most 2 Spark JVMs at once
+      PYTHONPATH: /opt/airflow/src
+      # Our job config (see src/lakehouse/config.py), using Docker service names
+      S3_ENDPOINT: http://rustfs:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      ICEBERG_REST_URI: http://iceberg-rest:8181
+      SOURCE_JDBC_URL: jdbc:postgresql://source-db:5432/ehr
+      SOURCE_DSN: postgresql://${SOURCE_USER}:${SOURCE_PASSWORD}@source-db:5432/ehr
+      SOURCE_USER: ${SOURCE_USER}
+      SOURCE_PASSWORD: ${SOURCE_PASSWORD}
+      TRINO_HOST: trino
+      TRINO_PORT: "8080"
+      SPARK_IVY_DIR: /opt/airflow/ivy
+      SPARK_DRIVER_MEMORY: 2g
+      LANDING_DIR: /opt/airflow/landing
+    ports:
+      - "8080:8080"   # Airflow UI
+      - "4040:4040"   # Spark UI of the job currently running
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
+      - ./data/landing:/opt/airflow/landing   # CMS files, shared with PyCharm
+      - airflow-ivy:/opt/airflow/ivy
+      - airflow-logs:/opt/airflow/logs
 volumes:
   source-db-data:
   rustfs-data:
   iceberg-catalog:
+  airflow-db-data:
+  airflow-ivy:
+  airflow-logs:

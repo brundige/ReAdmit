@@ -65,7 +65,7 @@ hip/knee replacement.
 | AI forecasting *(planned)* | Spark MLlib / Python ML on gold-layer features |
 | Serving | Trino |
 | Orchestration | Apache Airflow 3 |
-| Dashboards *(planned)* | Apache Superset |
+| Dashboards | Apache Superset |
 
 ## Status
 
@@ -81,7 +81,8 @@ hip/knee replacement.
 - [x] Airflow orchestration: pipeline every 30 min, daily CMS check, EHR simulator, nightly Iceberg maintenance
 - [ ] Simulator fix: background returns currently inflate observed readmission rates vs. CMS
 - [ ] AI forecasting of readmission rates, penalty risk, volume and length of stay
-- [ ] Dashboards
+- [x] Superset on Trino with ReAdmit branding; CMS readmissions dashboard (national, state, county, hospital)
+- [ ] Dashboards as code: export the Superset dashboard into the repo
 
 ## Getting started
 
@@ -90,7 +91,7 @@ Requires Docker, Python 3.12 and Java 17+.
 ```bash
 cd lakehouse
 cp .env.example .env                  # local-only credentials
-docker compose up -d --wait           # storage, catalog, Postgres EHR, Trino, Airflow
+docker compose up -d --wait           # storage, catalog, Postgres EHR, Trino, Airflow, Superset
 
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
@@ -120,6 +121,7 @@ jobs on a schedule; DAGs start paused, so switch them on in the Airflow UI.
 | Trino | `localhost:8081`, catalog `lakehouse` |
 | Airflow UI | http://localhost:8080 |
 | Spark UI (while a job runs) | http://localhost:4040 |
+| Superset | http://localhost:8088 (admin / admin) |
 
 ## Layout
 
@@ -131,6 +133,7 @@ lakehouse/
     source-db/           EHR schema (runs on first Postgres start)
     trino/               Trino Iceberg catalog
     airflow/             Airflow image with Java + Spark
+    superset/            Superset image: Trino driver, ReAdmit config and logo
   src/lakehouse/
     config.py            catalog, namespaces, CMS dataset ids
     spark.py             Spark session wired to Iceberg + RustFS

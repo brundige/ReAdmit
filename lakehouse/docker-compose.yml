@@ -90,6 +90,26 @@ services:
     volumes:
       - ./infra/trino/catalog:/etc/trino/catalog:ro
 
+  superset:
+    build: ./infra/superset
+    depends_on:
+      - trino
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+    ports:
+      - "8088:8088"
+    volumes:
+      - superset-home:/app/superset_home
+    command:
+      - /bin/sh
+      - -c
+      - |
+        superset db upgrade &&
+        (superset fab create-admin --username admin --firstname Admin --lastname User \
+           --email admin@example.com --password admin || true) &&
+        superset init &&
+        superset run -h 0.0.0.0 -p 8088 --with-threads
+
   # ----------------------------------------------------------- orchestration
   airflow-db:
     image: postgres:17
@@ -151,3 +171,4 @@ volumes:
   airflow-db-data:
   airflow-ivy:
   airflow-logs:
+  superset-home:

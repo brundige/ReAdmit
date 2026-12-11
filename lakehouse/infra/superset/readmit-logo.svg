@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 150 32" width="150" height="32" role="img" aria-label="ReAdmit">
+  <!-- return arrow around a pulse line: a patient coming back -->
+  <g fill="none" stroke="#0E7C86" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M25.5 9.5A12 12 0 1 0 28 17"/>
+    <path d="M26.5 4.5v5.5h-5.5"/>
+    <path d="M7.5 17h4.5l2.5-5 3.5 10 2.5-5h3"/>
+  </g>
+  <text x="37" y="23" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#1F2937">Re<tspan fill="#0E7C86">Admit</tspan></text>
+</svg>
